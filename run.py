@@ -657,9 +657,15 @@ def write_report(path, model, res, sols, args, files):
     L.append(f"- Solver: {'dense reference' if args.get('dense') else 'pFFT + conjugate gradient'}"
              + ("" if args.get('dense') else f", near_cells = {args.get('near_cells')}"))
     if model.get('contacts'):
-        L.append(f"- Bridges: {len(model['bridges'])}, contacts (feet): "
+        line = args.get('bridge_contact', "edge") == "edge"
+        L.append(f"- Bridges: {len(model['bridges'])}, "
+                 f"{'contact lines' if line else 'contacts (feet)'}: "
                  f"{len(model['contacts'])}, pillar inductances "
                  f"{'included' if np.any(model.get('pillar_L')) else 'disabled'}")
+        L.append("- Bridge contact: " + (
+            "the film carries the current under a foot, the current climbs "
+            "along the edge of the film under the bridge" if line else
+            "each foot is one node, no planar current is computed under it"))
     if model.get('bridges'):
         L.append("- Bridge shape: " + (
             "closest rectangle to each layer-2 polygon (minimum area of the "
@@ -1233,6 +1239,7 @@ def run(gds, seg_len, thickness=None, lambda_L=None, L_square=None,
         verbose=verbose, Bext=Bext,
         report_args=dict(gds=gds,
                          bridge_snap_angle=kw.get('bridge_snap_angle', 0.5),
+                         bridge_contact=kw.get('bridge_contact', "edge"),
                          thickness=thickness, lambda_L=lambda_L,
                          L_square=L_square, invocation=invocation,
                          version_info=version_info()))
@@ -1416,6 +1423,12 @@ def main(argv=None):
                    choices=["ends", "all"],
                    help="feet of a bridge: 'ends' keeps the two most distant "
                         "overlap regions, 'all' keeps them all (default ends)")
+    p.add_argument("--bridge-contact", type=str, default="edge",
+                   choices=["edge", "foot"],
+                   help="'edge': the film carries the current under a foot and "
+                        "the current climbs at the edge of the film under the "
+                        "bridge. 'foot': the whole foot is one node, as until "
+                        "version 1.0.0 (default edge)")
     p.add_argument("--pillar-side", type=float, default=30.0,
                    help="side of the square pillar base (um)")
     p.add_argument("--pillar-height", type=float, default=None,
@@ -1512,7 +1525,8 @@ def main(argv=None):
         backend=a.backend,
         bridge_height=a.bridge_height, bridge_thickness=a.bridge_thickness,
         bridge_lambda=a.bridge_lambda, ground_resistances=gr,
-        bridge_feet=a.bridge_feet, pillar_side=a.pillar_side,
+        bridge_feet=a.bridge_feet, bridge_contact=a.bridge_contact,
+        pillar_side=a.pillar_side,
         pillar_height=a.pillar_height, pillar_lambda=a.pillar_lambda,
         pillars=not a.no_pillars,
         layer_metal=a.layer_metal, layer_bridge=a.layer_bridge,

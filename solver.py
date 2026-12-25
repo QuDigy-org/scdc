@@ -22,23 +22,51 @@ except ImportError:                      # fichiers a plat, sans package
 class Contact:
     """Perfect vertical contact between two sheets (airbridge foot, via).
 
+    Without weights, the two node sets are areas and the contact is one single
+    node of the network: a current crosses the whole area at no energy cost, so
+    the planar current inside the area is lost.
+
+    With weights, the contact is a line: nodes_a[i] and nodes_b[i] are the same
+    point of the plane, on the edge of each sheet. The current that climbs at each
+    point of the line is then an unknown of the problem (see current_basis).
+
     Attributes:
         nodes_a: Global node indices of the lower sheet.
         nodes_b: Global node indices of the upper sheet.
         name: Identifier.
+        weights: Share of each node in the current of the loop fields, or None.
+        free: Positions, in nodes_a, of the nodes where the stream function
+            passes from one sheet to the other.
+        beyond: Triangles of the lower sheet on the other side of the line, when
+            this sheet goes on under the bridge (a junction).
     """
 
-    def __init__(self, nodes_a, nodes_b, name=""):
+    def __init__(self, nodes_a, nodes_b, name="", weights=None, free=(), beyond=()):
         """Store the two node sets of the contact.
 
         Args:
             nodes_a: Global node indices of the lower sheet.
             nodes_b: Global node indices of the upper sheet.
             name: Identifier.
+            weights: Length of line carried by each node, for a line contact.
+            free: Positions of the nodes of the line that get an unknown: all but
+                the two ends of an open line, all but one of a closed line.
+            beyond: Global indices of the triangles of the lower sheet that touch
+                the line from the side of the raised part.
+
+        Raises:
+            ValueError: If the two sides of a line contact do not match.
         """
         self.nodes_a = np.asarray(nodes_a, dtype=int)
         self.nodes_b = np.asarray(nodes_b, dtype=int)
         self.name = name
+        self.weights = None if weights is None else np.asarray(weights, dtype=float)
+        self.free = np.asarray(free, dtype=int)
+        self.beyond = np.asarray(beyond, dtype=int)
+        if self.weights is not None and not (
+                len(self.nodes_a) == len(self.nodes_b) == len(self.weights)):
+            raise ValueError("a line contact needs one node of each sheet and "
+                             "one weight per point")
 
 
 class Terminal:
@@ -184,10 +212,13 @@ def contact_current_operator(asm: Assembly, contacts):
         I_k = Dx[k] . K_x + Dy[k] . K_y = Sum_{i in nodes_a} Int grad(phi_i).K dA
 
     This is the weak divergence of K on the lower sheet, summed over the nodes of
-    the foot. The field z x grad(g) being divergence free and tangent to the edges,
+    the contact. The field z x grad(g) being divergence free and tangent to the edges,
     this functional depends only on the seed and on the loop fields, and is exactly
     +-1 on the loop field of a cycle through the contact. A terminal that covers
     nodes of nodes_a adds its injected current to the value.
+
+    For a line contact the sum is taken on the upper sheet, with the opposite sign.
+    The value is the same, and a terminal on the film does not change it.
 
     Args:
         asm: Assembly.
@@ -199,13 +230,14 @@ def contact_current_operator(asm: Assembly, contacts):
     rows, cols, vx, vy = [], [], [], []
     for k, c in enumerate(contacts):
         mask = np.zeros(asm.n_nodes, dtype=bool)
-        mask[c.nodes_a] = True
+        side, sign = (c.nodes_a, 1.0) if c.weights is None else (c.nodes_b, -1.0)
+        mask[side] = True
         for a in range(3):
             t = np.where(mask[asm.triangles[:, a]])[0]
             rows.append(np.full(len(t), k))
             cols.append(t)
-            vx.append(asm.grad[t, a, 0] * asm.area[t])
-            vy.append(asm.grad[t, a, 1] * asm.area[t])
+            vx.append(sign * asm.grad[t, a, 0] * asm.area[t])
+            vy.append(sign * asm.grad[t, a, 1] * asm.area[t])
     n = len(contacts)
     if n == 0:
         z = sp.csr_matrix((0, asm.n_tri))
@@ -281,6 +313,87 @@ def _node_loads(asm: Assembly, nodes, total, profile="uniform"):
         w = np.ones(len(nodes))
     f[nodes] = total * w / w.sum()
     return f
+
+
+def _contact_loads(asm: Assembly, contact, nodes, total):
+    """Distribute the current of a contact over the nodes of one of its sides.
+
+    Args:
+        asm: Assembly.
+        contact: Contact.
+        nodes: contact.nodes_a or contact.nodes_b.
+        total: Total current, in A.
+
+    Returns:
+        (n_nodes,) nodal loads, in A: by length along a line contact, by node area
+        over an area contact.
+    """
+    if contact.weights is None:
+        return _node_loads(asm, nodes, total, "uniform")
+    f = np.zeros(asm.n_nodes)
+    f[nodes] = total * contact.weights / contact.weights.sum()
+    return f
+
+
+def merge_groups(contacts):
+    """List the nodes that the contacts hold at the same potential.
+
+    Args:
+        contacts: Sequence of Contact.
+
+    Returns:
+        List of node arrays: one group for an area contact, one pair of nodes per
+        point for a line contact. One group for a whole line would let the current
+        slide along it at no energy cost.
+    """
+    out = []
+    for c in contacts:
+        if c.weights is None:
+            out.append(np.concatenate([c.nodes_a, c.nodes_b]))
+        else:
+            out.extend(np.column_stack([c.nodes_a, c.nodes_b]))
+    return out
+
+
+def current_basis(asm: Assembly, contacts=()):
+    """Build the stream-function unknowns, line contacts included.
+
+    Each interior node of a line contact gets one unknown h. It adds the same hat
+    function to the stream function of the two sheets, so the current that leaves
+    the lower sheet at a point of the line enters the upper sheet at the same
+    point: the two sheets behave as one film folded along the line.
+
+    Where a junction continues the lower sheet under the bridge, three sheets meet
+    on the line. The hat function is then left out of the triangles of the
+    junction (Contact.beyond), and the ordinary unknown of the node carries the
+    current that enters the junction.
+
+    Args:
+        asm: Assembly.
+        contacts: Sequence of Contact.
+
+    Returns:
+        Tuple (node_dof, ndof, hole_dofs, loops, Cx, Cy), as build_dof_map and
+        stream_operator. The unknowns of the line contacts come last.
+    """
+    node_dof, ndof, hole_dofs, loops = build_dof_map(asm)
+    Cx, Cy = stream_operator(asm, node_dof, ndof)
+    pairs = [np.column_stack([c.nodes_a[c.free], c.nodes_b[c.free]])
+             for c in contacts if len(c.free)]
+    if pairs:
+        pairs = np.vstack(pairs)
+        n = len(pairs)
+        P = sp.csr_matrix((np.ones(2 * n), (pairs.T.ravel(), np.tile(np.arange(n), 2))),
+                          shape=(asm.n_nodes, n))
+        Fx, Fy = stream_operator(asm, np.arange(asm.n_nodes), asm.n_nodes)
+        keep = np.ones(asm.n_tri)
+        for c in contacts:
+            keep[c.beyond] = 0.0
+        Fx, Fy = sp.diags(keep) @ Fx, sp.diags(keep) @ Fy
+        Cx = sp.hstack([Cx, Fx @ P]).tocsr()
+        Cy = sp.hstack([Cy, Fy @ P]).tocsr()
+        ndof += n
+    return node_dof, ndof, hole_dofs, loops, Cx, Cy
 
 
 def _fundamental_cycles(n_patch, edges):
@@ -453,7 +566,7 @@ def solve_currents(asm: Assembly, terminals, contacts=(), fluxoid=None,
     if abs(loads.sum()) > 1e-12 * max(1.0, np.abs(loads).sum()):
         raise ValueError("terminal currents do not sum to zero")
 
-    merge = [np.concatenate([c.nodes_a, c.nodes_b]) for c in contacts]
+    merge = merge_groups(contacts)
     S = asm.stiffness()
     if np.any(loads):
         kseed = resistive_field(asm, loads, merge_groups=merge, K_stiff=S)
@@ -469,13 +582,12 @@ def solve_currents(asm: Assembly, terminals, contacts=(), fluxoid=None,
         f = np.zeros(asm.n_nodes)
         for k, s in cyc:
             c = contacts[k]
-            f -= _node_loads(asm, c.nodes_a, s, "uniform")
-            f += _node_loads(asm, c.nodes_b, s, "uniform")
+            f -= _contact_loads(asm, c, c.nodes_a, s)
+            f += _contact_loads(asm, c, c.nodes_b, s)
         B[:, :, ci] = resistive_field(asm, f, merge_groups=None, K_stiff=S)
 
     # ------------------------------------------------- degres de liberte
-    node_dof, ndof, hole_dofs, loops = build_dof_map(asm)
-    Cx, Cy = stream_operator(asm, node_dof, ndof)
+    node_dof, ndof, hole_dofs, loops, Cx, Cy = current_basis(asm, contacts)
     if verbose:
         print(f"  {asm.n_tri} triangles, {ndof} stream-function dofs, "
               f"{len(hole_dofs)} holes, {len(cycles)} bridge loop(s)")

@@ -8,7 +8,7 @@ to the plane is computed as well, with the flux concentration `Φ/(A B_ext)` in
 each layer-5 surface (§2.7). All produced files and all program messages are
 in English.
 
-Version 1.0.0 (`version.py`, `python run.py --version`). The report starts
+Version 2.0.0 (`version.py`, `python run.py --version`). The report starts
 with the version, a fingerprint of the source files, the command typed in the
 terminal and an equivalent command where every option is explicit.
 
@@ -21,7 +21,7 @@ The user guide, the theory, the examples and the API reference are in
 folder (packages `mkdocs-material`, `mkdocstrings-python`, `mkdocs-gen-files`,
 `mkdocs-literate-nav` and `mkdocs-section-index`).
 
-Two corrections to the commands of this README, for version 1.0.0:
+Two corrections to the commands of this README:
 
 - on `example.gds`, `--seg 1.5` stops with "a single contact region"; use
   `--seg 0.45`;
@@ -157,7 +157,7 @@ K = K_seed  +  Σ_b α_b F_b  +  ẑ × ∇g
   terminals, obtained from an auxiliary resistive problem `∇·(σ∇V) = 0`.
 - `F_b` are the loop fields associated with the airbridges. Their number is the
   cycle rank of the graph whose vertices are the connected components of metal
-  and of bridges, and whose edges are the bridge feet. A bridge that
+  and of bridges, and whose edges are the bridge contacts. A bridge that
   short-circuits two points of the same plane creates a degree of freedom. A
   bridge that is the only path between two disjoint planes does not.
 - `g` is a nodal P1 stream function, constant on each contour, with one free
@@ -242,6 +242,17 @@ components furthest apart are feet, the others are flown over without contact.
 `--bridge-feet all` restores the behaviour where every overlap region is a
 contact (multiple vias).
 
+**Contact of a foot.** By default (`--bridge-contact edge`) a foot lies on the
+film. The film carries the current under the foot, with the sheet inductances of
+the two layers in parallel, and only the part of the bridge that is not on a foot
+is a sheet at `z = h`. The two sheets share their mesh nodes along the edge of the
+film under the bridge, and each interior node of this line is an unknown of the
+stream function common to both sheets: the current climbs where the energy is the
+lowest. `--bridge-contact foot` is the model used until version 1.0.0, where all
+the nodes of a foot are one node of the network. The current then jumps from one
+side of the foot to the other, and the field of this length is missing: a mutual
+inductance can be 46 % low with feet of 22 µm (`docs/examples.md`, section 9).
+
 **Bridges as rectangles.** By default (`--bridge-shape rect`) every connected
 component `P` of layer 2 is replaced, before the feet are computed, by the
 rectangle `R` closest to it in the sense of the area of the symmetric
@@ -275,7 +286,7 @@ for each bridge, the number of vertices, centre, sides, angle, `IoU` and the
 largest distance of a vertex of `P` to `∂R`, and a warning is printed when
 `IoU < 0.95`. `--bridge-shape exact` keeps the polygons as drawn.
 
-Each foot is connected to the plane by a vertical pillar, a parallelepiped with
+Each contact has a vertical pillar, a parallelepiped with
 a square base of side `a` (`--pillar-side`, default 30 µm) and height `h`
 (`--pillar-height`, default `--bridge-height`). A vertical current produces no
 `B_z` and does not couple to the horizontal sheets, the scalar product `J·J'` of
@@ -307,7 +318,7 @@ valid for `h ≫ a` and `d ≫ a`, the relative error being `O((a/h)²)` and
 `O((a/d)²)`.
 
 The current `I_k` is the weak divergence of `K` summed over the nodes of the
-foot (`solver.contact_current_operator`), a linear functional of `K` that
+contact (`solver.contact_current_operator`), a linear functional of `K` that
 depends only on the seed and on the loop fields. The term `Dᵀ L_p D` has rank
 `n_contacts`, it is added to the conjugate-gradient operator and to the loop
 block of the preconditioner. `run.py` prints the current and the
@@ -354,9 +365,10 @@ per triangle. `A_ext` has no `z` component, it does not couple to the
 vertical pillars. The result does not depend on the gauge centre `r_c`. For
 `K = ẑ × ∇g`, `∫ (ẑ × ∇g)·∇χ dA = Σ_c g_c ∮ ∇χ·dl = 0`. For a bridge loop,
 the current of pillar `k` leaves the plane at the barycentre `p_k` of the
-foot nodes of the plane and enters the bridge at the barycentre `b_k` of the
-foot nodes of the bridge. Since `p_k ≠ b_k` on the mesh, each loop is closed
-by the segment `p_k → b_k`, which adds
+contact nodes of the plane and enters the bridge at the barycentre `b_k` of the
+contact nodes of the bridge. With `--bridge-contact edge` the two are the same
+point. With `foot`, `p_k ≠ b_k` on the mesh: each loop is closed by the segment
+`p_k → b_k`, which adds
 
 ```
 Σ_k I_k A_ext((p_k + b_k)/2) · (b_k − p_k)
@@ -484,6 +496,7 @@ Useful options.
 | `--bridge-height` | altitude of the airbridges |
 | `--bridge-thickness`, `--bridge-lambda` | distinct properties for the bridges |
 | `--bridge-feet` | `ends` (default, two extreme feet) or `all` |
+| `--bridge-contact` | `edge` (default, the film carries the current under a foot) or `foot` (a foot is one node, until version 1.0.0) |
 | `--bridge-shape` | `rect` (default, closest rectangle to each layer-2 polygon) or `exact` |
 | `--bridge-snap-angle` | tilt (deg) below which a bridge rectangle is made axis-aligned, default 0.5 |
 | `--pillar-side`, `--pillar-height`, `--pillar-lambda`, `--no-pillars` | bridge pillars |
@@ -632,6 +645,7 @@ source is written (`--map k` to write only one).
 
 ```bash
 python validation.py
+python -m pytest tests          # contact of the bridges
 ```
 
 ---
@@ -655,8 +669,8 @@ knowing.
    edge current as soon as `Λ ≪ W`, and therefore the inductance.
 4. **Airbridges.** They are modelled as planar sheets at `z = h` connected to
    layer 1 by straight pillars with a lumped inductance (§2.5). The real
-   curvature of the bridge, the contact resistance and the current distribution
-   over the pillar cross-section near the feet are neglected.
+   curvature of the bridge, the slope of its ends and the contact resistance are
+   neglected.
 5. **Injection contacts.** The vertical current profile in the disks of layers 3
    and 4 is imposed by the auxiliary resistive problem and is not relaxed. This
    affects the current crowding inside the pad, and very little the far field.

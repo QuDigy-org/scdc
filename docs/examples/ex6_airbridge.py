@@ -129,7 +129,8 @@ def main():
     ax.plot([12], [100 * default_pillars], 'x', color=MUTED, ms=9, mew=2,
             label='bridge share with the default pillars (wrong here)')
     for s, v in zip(HS, share):
-        ax.text(s - (0.25 if s > 17 else 0), v + 6, f'{v:.0f} %', ha='center', fontsize=8.5)
+        ax.text(s - (0.25 if s == 20 else 0), v + (-14 if s in (18, 19) else 6),
+                f'{v:.0f} %', ha='center', fontsize=8.5)
     ax.set_xlabel('height of the slot s (um), strip width 20 um')
     ax.set_ylabel('share of I (%)')
     ax.set_xlim(3.5, 21)

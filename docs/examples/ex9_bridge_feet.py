@@ -12,7 +12,9 @@ the plane z = 0 and the strap at z = 3 um. Three paths are compared:
   * "device":  a real foot rests on the film, so the current stays at z = 0
                over the foot and climbs at its inner edge;
   * "removed": no current at all over the two feet.
-The package treats a foot as one node of the model, so it is expected to follow
+By default the film carries the current under a foot (bridge_contact='edge'), so
+the package is expected to follow "device". With bridge_contact='foot', the only
+model until version 1.0.0, a foot is one node: it is expected to follow
 "removed". The script also repeats example 6 with short feet.
 """
 
@@ -70,12 +72,13 @@ def geometry(foot):
         rect(RING[0][0], RING[0][1], RING[2][0], RING[2][1], 5)]
 
 
-def solve(folder, foot):
+def solve(folder, foot, contact):
     gds = write_gds(os.path.join(folder, f'feet_{foot:g}.gds'), geometry(foot))
     model, sols, res = run(gds, seg_len=0.25, seg_max=0.75, fine_radius=1000.0,
                            thickness=0.1, lambda_L=0.09, current=I, bridge_height=H,
-                           pillars=False, plot=False, verbose=False,
-                           out_prefix=os.path.join(folder, f'feet_{foot:g}'))
+                           pillars=False, bridge_contact=contact, plot=False,
+                           verbose=False,
+                           out_prefix=os.path.join(folder, f'feet_{foot:g}_{contact}'))
     return model['assembly'], sols[0].K, res['M'][0, 0] * 1e12
 
 
@@ -90,14 +93,15 @@ def section_current(asm, K, x, half=0.5):
     return total / (2 * half)
 
 
-def share_of_example_6(folder, foot):
+def share_of_example_6(folder, foot, contact):
     """Bridge share of example 6 (slot s = 12 um) with another overlap per foot."""
     items = [p for p in ex6.geometry(12.0) if p.layer != 2]
     items.append(rect(-3 - foot, -2, 3 + foot, 2, 2))
     gds = write_gds(os.path.join(folder, f'ex6_feet_{foot:g}.gds'), items)
     _, sols, _ = run(gds, seg_len=0.5, seg_max=1.5, thickness=0.1, lambda_L=0.09,
-                     current=I, bridge_height=H, pillars=False, plot=False,
-                     verbose=False, out_prefix=os.path.join(folder, 'ex6_feet'))
+                     current=I, bridge_height=H, pillars=False,
+                     bridge_contact=contact, plot=False, verbose=False,
+                     out_prefix=os.path.join(folder, 'ex6_feet'))
     return 100 * np.abs(sols[0].info['contact_currents']).max() / I
 
 
@@ -107,33 +111,33 @@ def main():
     device = exact(0.0, 'device')
     res = {}
     for foot in FEET:
-        asm, K, M = solve(folder, foot)
-        res[foot] = dict(asm=asm, K=K, M=M, drawing=exact(foot, 'drawing'),
-                         removed=exact(foot, 'removed'))
-        r = res[foot]
         print(f' overlap of each foot {foot:g} um')
-        check('M: package against the exact flux of the drawing', r['drawing'], M,
-              'pH', '{:.3f}')
-        check('M: package against "no current over the feet"', r['removed'], M,
-              'pH', '{:.3f}')
-        check('M: package against the exact flux of the device', device, M,
-              'pH', '{:.3f}', note='real feet of any length')
+        for contact in ('edge', 'foot'):
+            asm, K, M = solve(folder, foot, contact)
+            res[foot, contact] = dict(asm=asm, K=K, M=M)
+            check(f'M, contact "{contact}", against the exact flux of the device',
+                  device, M, 'pH', '{:.3f}')
+        check('M, contact "foot", against "no current over the feet"',
+              exact(foot, 'removed'), M, 'pH', '{:.3f}')
 
-    print(' current through a section, 22 um feet (film + bridge)')
-    r = res[22.0]
-    for x, where in ((60, 'film'), (100, 'left foot'), (120, 'bridge'),
-                     (139, 'right foot'), (170, 'film')):
-        i = 1e3 * section_current(r['asm'], r['K'], x)
-        if where.endswith('foot'):
-            info(f'x = {x} um ({where}), in mA', i, 'mA', '{:.4f}',
-                 note='the model has no current here')
-        else:
-            check(f'x = {x} um ({where})', 1.0, i, 'mA', '{:.4f}')
+    for contact in ('edge', 'foot'):
+        print(f' current through a section, 22 um feet, contact "{contact}"')
+        r = res[22.0, contact]
+        for x, where in ((60, 'film'), (100, 'left foot'), (120, 'bridge'),
+                         (139, 'right foot'), (170, 'film')):
+            i = 1e3 * section_current(r['asm'], r['K'], x)
+            if contact == 'foot' and where.endswith('foot'):
+                info(f'x = {x} um ({where}), in mA', i, 'mA', '{:.4f}',
+                     note='this model has no current here')
+            else:
+                check(f'x = {x} um ({where})', 1.0, i, 'mA', '{:.4f}')
 
     print(' example 6 (slot s = 12 um), share of the current in the bridge')
-    for foot in (6.0, 1.0, 0.5):
-        info(f'overlap of each foot {foot:g} um', share_of_example_6(folder, foot),
-             '%', '{:.2f}', note='no closed formula')
+    for contact in ('edge', 'foot'):
+        for foot in (6.0, 1.0, 0.5):
+            info(f'contact "{contact}", overlap of each foot {foot:g} um',
+                 share_of_example_6(folder, foot, contact), '%', '{:.2f}',
+                 note='no closed formula')
 
     # ---------------------------------------------------------------- figure
     fig = plt.figure(figsize=(12.0, 5.4))
@@ -155,9 +159,9 @@ def main():
     ax.text(120, -10, 'cut 16 um', ha='center', fontsize=8)
     ax.text(120, 4, 'bridge, 3 um above', color=INK, fontsize=8, ha='center')
     arrow(ax, (68, 3.5), (78, 3.5))
-    ax.text(68, 7.5, '1 mA in (x = 0)', fontsize=8)
+    ax.text(68, 5.5, '1 mA in', fontsize=8)
     arrow(ax, (160, 3.5), (170, 3.5))
-    ax.text(156, 7.5, 'return (x = 200)', fontsize=8)
+    ax.text(158, 5.5, 'return', fontsize=8)
     ax.text(68, -5.5, 'line, 1 um wide', fontsize=8)
     ax.set_xlim(*xlim)
     ax.set_ylim(-12, 43)
@@ -166,50 +170,53 @@ def main():
 
     ax = fig.add_subplot(gs[1, 0])
     xs = np.arange(xlim[0] + 1, xlim[1], 1.0)
-    for foot, color, ls in ((22.0, BLUE, '-'), (1.0, ORANGE, '--')):
-        r = res[foot]
+    for contact, color, ls, text in (('edge', BLUE, '-', "'edge' (default)"),
+                                     ('foot', ORANGE, '--', "'foot'")):
+        r = res[22.0, contact]
         cur = [1e3 * section_current(r['asm'], r['K'], x) for x in xs]
-        ax.plot(xs, cur, ls, color=color, lw=1.8, label=f'{foot:g} um feet')
+        ax.plot(xs, cur, ls, color=color, lw=1.8, label=text)
     for x0, x1 in ((CUT[0] - 22, CUT[0]), (CUT[1], CUT[1] + 22)):
         ax.axvspan(x0, x1, color='#000000', alpha=0.06, lw=0)
-    ax.text(101, 0.45, 'under the foot:\nno current\nin the model', ha='center',
+    ax.text(101, 0.45, "under the foot:\nno current\nwith 'foot'", ha='center',
             fontsize=8)
     ax.set_xlim(*xlim)
-    ax.set_ylim(-0.08, 1.3)
+    ax.set_ylim(-0.08, 1.45)
     ax.set_xlabel('x (um)')
     ax.set_ylabel('current, film + bridge (mA)')
-    ax.set_title('computed current through a section of the line')
+    ax.set_title('computed current through a section of the line, 22 um feet')
     ax.legend(loc='upper right', ncol=2)
 
     ax = fig.add_subplot(gs[:, 1])
     feet = np.linspace(0.0, 23.0, 100)
-    ax.axhspan(0.97 * device, 1.03 * device, color=MUTED, alpha=0.12, lw=0,
-               label='device value +/- 3 %')
     ax.axhline(device, color=MUTED, lw=1.2, ls='--',
                label=f'exact, real device: {device:.2f} pH')
-    ax.plot(feet, [exact(f, 'drawing') for f in feet], color=INK, lw=1.4,
-            label='exact, strap drawn at 3 um')
-    ax.plot(feet, [exact(f, 'removed') for f in feet], color=ORANGE, lw=1.4,
+    ax.plot(feet, [exact(f, 'removed') for f in feet], color=INK, lw=1.2,
             label='exact, no current over the feet')
-    ax.plot(FEET, [res[f]['M'] for f in FEET], 'o', color=BLUE, ms=7,
-            label='SCDC')
-    for f in FEET:
-        diff = 100 * (res[f]['M'] / device - 1)
-        dx, dy = {22.0: (-1.0, 0.25), 10.0: (0.5, 0.15), 5.0: (0.5, -0.05),
-                  2.0: (0.5, -0.12), 1.0: (0.7, -0.02)}[f]
-        ax.text(f + dx, res[f]['M'] + dy, f'{res[f]["M"]:.2f} pH ({diff:+.0f} %)',
-                fontsize=8, ha='right' if f == 22.0 else 'left')
-    ax.set_xlim(0, 23.5)
+    for contact, color, mark, text in (
+            ('edge', BLUE, 'o', "SCDC, bridge_contact='edge' (default)"),
+            ('foot', ORANGE, 's', "SCDC, bridge_contact='foot'")):
+        ax.plot(FEET, [res[f, contact]['M'] for f in FEET], mark, color=color, ms=7,
+                label=text)
+        for f in FEET:
+            if f == 1.0 or (contact == 'edge' and f == 2.0):    # no room
+                continue
+            M = res[f, contact]['M']
+            up = contact == 'edge'
+            ax.text(f if up else f - 0.5 if f == 22.0 else f + 0.5,
+                    M + (0.18 if up else -0.05), f'{100 * (M / device - 1):+.1f} %',
+                    fontsize=8, ha='center' if up else 'right' if f == 22.0 else 'left')
+    ax.set_xlim(0, 23.8)
     ax.set_ylim(5.0, 12.0)
     ax.set_xlabel('overlap of each foot, as drawn (um)')
     ax.set_ylabel('M from the line to the rectangle (pH)')
     ax.set_title('mutual inductance against the drawn overlap')
     ax.legend(loc='lower left')
 
-    low = 100 * (res[22.0]['M'] / device - 1)
-    short = 100 * (res[1.0]['M'] / device - 1)
-    fig.suptitle(f'A large bridge foot loses current: M is {low:+.0f} % with 22 um '
-                 f'feet and {short:+.0f} % with 1 um feet', fontsize=10.5, y=0.985)
+    new = 100 * (res[22.0, 'edge']['M'] / device - 1)
+    old = 100 * (res[22.0, 'foot']['M'] / device - 1)
+    fig.suptitle(f'The film carries the current under a foot: with 22 um feet M is '
+                 f'{new:+.1f} % from the exact value, {old:+.0f} % when a foot is one node',
+                 fontsize=10.5, y=0.985)
     save(fig, 'ex9_bridge_feet.png')
 
 

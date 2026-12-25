@@ -725,11 +725,13 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
     A bridge loop closes through vertical pillars, along which d chi/dz = 0.
 
     Contacts (bridge feet). On the mesh, the current of pillar k leaves the plane
-    at the area-weighted centroid p_k of the foot nodes of the plane and enters the
-    bridge at the centroid b_k of the foot nodes of the bridge (solver._node_loads),
-    and p_k != b_k in general. The loop is closed exactly by the straight segment
-    p_k -> b_k carried by the upward pillar current I_k = D_k . K
-    (solver.contact_current_operator), which adds the term
+    at the centroid p_k of the contact nodes of the plane and enters the bridge at
+    the centroid b_k of the contact nodes of the bridge. On a contact line the two
+    are the same point. When a foot is one node (Contact without weights), the
+    centroids are weighted by the node areas (solver._node_loads) and p_k != b_k in
+    general. The loop is closed exactly by the straight segment p_k -> b_k carried
+    by the upward pillar current I_k = D_k . K (solver.contact_current_operator),
+    which adds the term
 
         Sum_k I_k A_ext((p_k + b_k)/2) . (b_k - p_k)
 
@@ -760,8 +762,10 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
         Dx, Dy = contact_current_operator(asm, contacts)
         c = np.zeros(len(contacts))
         for k, ct in enumerate(contacts):
+            weights = getattr(ct, 'weights', None)
+
             def cen(nd):
-                """Area-weighted centroid of a set of nodes.
+                """Centroid of a set of nodes, weighted as the loads of the contact.
 
                 Args:
                     nd: Node indices.
@@ -769,7 +773,7 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
                 Returns:
                     (2,) position, in um.
                 """
-                w = asm.node_area[nd]
+                w = asm.node_area[nd] if weights is None else weights
                 return (w[:, None] * asm.points[nd]).sum(axis=0) / w.sum()
             p, b = cen(ct.nodes_a), cen(ct.nodes_b)
             Am = uniform_field_vector_potential(0.5 * (p + b), Bz, center)[0]
