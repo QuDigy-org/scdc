@@ -1,31 +1,30 @@
-"""
-fast.py -- Produit matrice-vecteur rapide et solveur iteratif.
+"""Fast matrix-vector product and iterative solver.
 
-Methode : FFT precorrigee (pFFT), voir J. R. Phillips et J. K. White,
-"A precorrected-FFT method for electrostatic analysis of complicated 3-D
-structures", IEEE Trans. CAD 16, 1059 (1997). Meme famille que l'acceleration
-multipolaire de FastHenry, adaptee ici a des nappes planes.
+Method: precorrected FFT (pFFT), see J. R. Phillips and J. K. White, "A
+precorrected-FFT method for electrostatic analysis of complicated 3-D
+structures", IEEE Trans. CAD 16, 1059 (1997). It is of the same family as the
+multipole acceleration of FastHenry, adapted here to flat sheets.
 
-Pour un vecteur de sources q_T (une composante de A_T * K_T) on veut
+For a source vector q_T (one component of A_T * K_T) one wants
 
-    (G q)_T = Somme_T'  G_TT' q_T' ,   G_TT' = IntInt dA dA' / |r - r'|
+    (G q)_T = Sum_T'  G_TT' q_T' ,   G_TT' = IntInt dA dA' / |r - r'|
 
-1. Champ lointain. Chaque triangle est projete sur une grille reguliere par
-   ses trois points de quadrature et des poids bilineaires (operateur creux
-   S). Le produit par le noyau 1/r sur la grille est une convolution, donc une
-   FFT. Le retour aux triangles utilise S^T, ce qui rend l'operateur
-   symetrique :  G_far = S K S^T.
-2. Champ proche. Pour les paires de triangles a moins de `near_cells` mailles
-   de grille, on retranche ce que la grille a calcule et on ajoute la valeur
-   exacte (quadrature 3 points, disque equivalent sur la diagonale).
-   G = S K S^T + (G_exact - S K S^T)|_proche.
+1. Far field. Each triangle is projected on a regular grid through its three
+   quadrature points and bilinear weights (sparse operator S). The product by
+   the kernel 1/r on the grid is a convolution, hence an FFT. The return to the
+   triangles uses S^T, which makes the operator symmetric: G_far = S K S^T.
+2. Near field. For the pairs of triangles closer than `near_cells` times the grid
+   spacing, or times the size of the triangle if it is larger, the value computed by the grid is subtracted and the exact value (three-point
+   quadrature, equivalent disk on the diagonal) is added:
+   G = S K S^T + (G_exact - S K S^T) restricted to the near pairs.
 
-L'energie E = k.W.k/2 est alors minimisee par gradient conjugue, avec pour
-preconditionneur la factorisation LU creuse de la partie locale de
-l'operateur (terme cinetique + champ proche exact), qui joue le role de la
-"sparsified matrix" de FastHenry.
+The energy E = k.W.k/2 is then minimised by conjugate gradient, the
+preconditioner being the sparse factorisation of the local part of the operator
+(kinetic term + exact near field), which plays the role of the "sparsified
+matrix" of FastHenry.
 
-Cout par iteration : O(N log N). Memoire : O(N).
+Cost per iteration: O(N log N). Memory: O(N).
+Lengths are in um, currents in A, inductances in H and energies in J.
 """
 
 from __future__ import annotations
@@ -56,15 +55,29 @@ except ImportError:
 
 # ======================================================================
 class FastKernel:
-    """Operateur q -> G q par FFT precorrigee."""
+    """Operator q -> G q by precorrected FFT.
+
+    It depends on the geometry only, not on Lambda, so one object serves several
+    solves on the same mesh.
+    """
 
     def __init__(self, asm: Assembly, grid=None, near_cells=3, prec_cells=1.5,
                  near_hmax=None, backend=None, verbose=True):
-        """near_hmax : plafond (um) sur la taille de triangle utilisee pour
-        le rayon de precorrection. Sur un maillage gradue, un grand triangle
-        adjacent a une zone fine peut avoir des dizaines de milliers de
-        voisins dans near_cells * h ; ce plafond borne le nombre de paires.
-        None = pas de plafond."""
+        """Build the projection, the FFT kernels and the near-field correction.
+
+        Args:
+            asm: Assembly.
+            grid: Grid spacing, in um. Default: median triangle size.
+            near_cells: Precorrection radius of triangle T,
+                near_cells * max(grid, h_T).
+            prec_cells: Same radius factor for the pairs kept in the preconditioner.
+            near_hmax: Cap, in um, on the triangle size used in the precorrection
+                radius. On a graded mesh a large triangle next to a fine area may have
+                tens of thousands of neighbours within near_cells * h; the cap bounds
+                the number of pairs. None: no cap.
+            backend: Backend object of accel.py. Default: get_backend("auto").
+            verbose: Print the grid, memory estimates and timing.
+        """
         t0 = time.time()
         self.asm = asm
         self.bk = backend if backend is not None else get_backend("auto", verbose)
@@ -196,7 +209,17 @@ class FastKernel:
 
     # ------------------------------------------------------------------
     def apply(self, q):
-        """G q pour q (n_tri,) ou (n_tri, m)."""
+        """Compute G q.
+
+        The factor mu0/(4*pi) is not included.
+
+        Args:
+            q: (n_tri,) or (n_tri, m) source values (in the solver, the components of
+                K in A/um; the triangle area is carried by the operator).
+
+        Returns:
+            Array of the shape of q, in um^3 times the unit of q.
+        """
         q = np.asarray(q, dtype=float)
         one_d = q.ndim == 1
         if one_d:
@@ -235,16 +258,45 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
                         prec_cells=1.5, near_hmax=None, tol=None, maxiter=400,
                         kernel=None, backend=None, pillar_L=None,
                         drive=None, verbose=True):
-    """Meme probleme que solver.solve_currents, resolu iterativement.
+    """Solve the same problem as solver.solve_currents, iteratively.
 
-    drive : (n_tri, 2) linear term a_T of the energy, G = E + Sum_T a_T.K_T,
-             see core.external_field_drive (uniform applied field). The
-             returned energy is the self energy E = K.W.K/2, the work term
-             Sum a.K is stored in info['drive_energy'].
+    Conjugate gradient is used first. If it does not converge (residual above
+    100*tol), MINRES restarts from its result. The convergence of MINRES is not
+    checked: read info['residual'].
 
-    kernel : FastKernel deja construit (le noyau ne depend que de la
-             geometrie, on peut le reutiliser quand seul Lambda change).
-    pillar_L : matrice des inductances des piliers, voir solver.solve_currents.
+    Args:
+        asm: Assembly.
+        terminals: List of Terminal whose currents sum to zero. May be empty.
+        contacts: Sequence of Contact.
+        fluxoid: Dictionary {contour index of a hole: n}, default n = 0.
+        terminal_profile: Current profile of the terminals, see solver._node_loads.
+        grid: FFT grid spacing, in um, see FastKernel.
+        near_cells: Precorrection radius in grid cells (default here 4, default of
+            FastKernel 3).
+        prec_cells: Radius factor of the preconditioner.
+        near_hmax: Cap on the triangle size in the precorrection radius, in um.
+        tol: Relative tolerance of the iterative solver. Default 1e-8 with a double
+            precision backend, 3e-6 with a single precision one.
+        maxiter: Largest number of CG iterations (MINRES: 4 times more).
+        kernel: FastKernel already built (the kernel depends on the geometry only,
+            so it can be reused when only Lambda changes). It must belong to the
+            same mesh, which is not checked; grid, near_cells, prec_cells, near_hmax
+            and backend are then ignored.
+        backend: Backend object of accel.py.
+        pillar_L: Pillar inductance matrix in H, see solver.solve_currents.
+        drive: (n_tri, 2) linear term a_T of the energy, G = E + Sum_T a_T.K_T, see
+            core.external_field_drive (uniform applied field). The returned energy
+            is the self energy E = K.W.K/2, the work term Sum a.K is stored in
+            info['drive_energy'].
+        verbose: Print the problem size and the solver progress.
+
+    Returns:
+        solver.Solution. Its info also holds residual, iterations (CG only), kernel
+        and W_apply.
+
+    Raises:
+        ValueError: If the terminal currents do not sum to zero, if pillar_L has a
+            wrong shape, or from core.resistive_field.
     """
     t0 = time.time()
 
@@ -296,7 +348,14 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         Dx, Dy = contact_current_operator(asm, contacts)
 
     def W_apply(k):
-        """k (n_tri,2) -> W k."""
+        """Apply the energy operator W (kinetic, magnetic and pillar terms).
+
+        Args:
+            k: (n_tri, 2) sheet current, in A/um.
+
+        Returns:
+            (n_tri, 2) array W k, such that the energy is Sum k.(W k)/2 in J.
+        """
         out = wkin[:, None] * k + cmag * FK.apply(k)
         if Lp is not None:
             v = Lp @ (Dx @ k[:, 0] + Dy @ k[:, 1])
@@ -305,6 +364,14 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         return out
 
     def expand(x):
+        """Field K (n_tri, 2) of a vector of unknowns x = (g, alpha), without the seed.
+
+        Args:
+            x: (ndof + nloop,) unknowns, in A.
+
+        Returns:
+            (n_tri, 2) sheet current, in A/um.
+        """
         g, al = x[:ndof], x[ndof:]
         k = np.column_stack([Cx @ g, Cy @ g])
         if nloop:
@@ -312,6 +379,14 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         return k
 
     def contract(y):
+        """Apply the transpose of expand.
+
+        Args:
+            y: (n_tri, 2) array.
+
+        Returns:
+            (ndof + nloop,) array.
+        """
         out = np.empty(ntot)
         out[:ndof] = Cx.T @ y[:, 0] + Cy.T @ y[:, 1]
         if nloop:
@@ -319,6 +394,14 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         return out
 
     def matvec(x):
+        """Product of the reduced matrix by x.
+
+        Args:
+            x: (ndof + nloop,) unknowns.
+
+        Returns:
+            (ndof + nloop,) array, in Wb.
+        """
         return contract(W_apply(expand(x)))
 
     A = spla.LinearOperator((ntot, ntot), matvec=matvec, dtype=float)
@@ -358,6 +441,11 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
     it = [0]
 
     def cb(xk):
+        """Count the CG iterations.
+
+        Args:
+            xk: Current iterate (unused).
+        """
         it[0] += 1
 
     x, info = _cg(A, rhs, M, tol, maxiter, cb)
@@ -388,7 +476,19 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
 
 
 def _cg(A, b, M, tol, maxiter, cb):
-    """scipy >= 1.12 utilise rtol, les versions anterieures tol."""
+    """Call scipy's conjugate gradient; scipy >= 1.12 uses rtol, older versions tol.
+
+    Args:
+        A: Linear operator.
+        b: Right-hand side.
+        M: Preconditioner.
+        tol: Relative tolerance.
+        maxiter: Largest number of iterations.
+        cb: Callback called at each iteration.
+
+    Returns:
+        Tuple (x, info) of scipy.sparse.linalg.cg.
+    """
     try:
         return spla.cg(A, b, M=M, rtol=tol, maxiter=maxiter, callback=cb)
     except TypeError:
@@ -397,6 +497,19 @@ def _cg(A, b, M, tol, maxiter, cb):
 
 
 def _minres(A, b, x0, M, tol, maxiter):
+    """Call scipy's MINRES, with rtol or tol depending on the scipy version.
+
+    Args:
+        A: Linear operator.
+        b: Right-hand side.
+        x0: Starting vector.
+        M: Preconditioner.
+        tol: Relative tolerance.
+        maxiter: Largest number of iterations.
+
+    Returns:
+        Tuple (x, info) of scipy.sparse.linalg.minres.
+    """
     try:
         return spla.minres(A, b, x0=x0, M=M, rtol=tol, maxiter=maxiter)
     except TypeError:
@@ -404,10 +517,17 @@ def _minres(A, b, x0, M, tol, maxiter):
 
 
 def _factorize(H):
-    """Factorisation creuse de la matrice locale (SPD).
+    """Factorise the sparse local matrix (symmetric positive definite).
 
-    CHOLMOD (scikit-sparse, multithread via SuiteSparse et le BLAS) si
-    disponible, sinon SuperLU de scipy. Retourne (solve, nnz, description).
+    CHOLMOD (scikit-sparse, multithreaded through SuiteSparse and BLAS) when
+    available, otherwise SuperLU of scipy, otherwise an incomplete LU.
+
+    Args:
+        H: Sparse square matrix.
+
+    Returns:
+        Tuple (solve, nnz, description), solve(b) being the application of the
+        inverse.
     """
     try:
         from sksparse.cholmod import cholesky
@@ -425,5 +545,14 @@ def _factorize(H):
 
 
 def total_energy_fast(asm, K, W_apply):
-    """E = k.W.k / 2 avec l'operateur rapide."""
+    """Compute the energy E = k.W.k / 2 with the fast operator.
+
+    Args:
+        asm: Assembly (unused).
+        K: (n_tri, 2) sheet current, in A/um.
+        W_apply: Function k -> W k.
+
+    Returns:
+        Energy, in J.
+    """
     return 0.5 * float(np.sum(K * W_apply(K)))

@@ -1,16 +1,17 @@
-"""
-make_example_gds.py -- Genere un GDS de demonstration respectant la
-convention de layers attendue par le solveur.
+"""Write a demonstration GDS that follows the layer convention of the solver.
 
-    layer 1 : metal supraconducteur (plan de masse fendu, ligne CPW)
-    layer 2 : vue de dessus des airbridges
-    layer 3 : polygones d'injection du courant, un calcul par polygone,
-              nommes par un label GDS (ici "IN_A", "IN_B")
-    layer 4 : disques de retour vers la masse
-    layer 5 : surfaces ou l'on veut le flux magnetique, nommees par un label
-    layer 6 : rectangles des jonctions Josephson, avec un label "EJ=20GHz"
+    layer 1: superconducting metal (ground plane with slots, CPW line)
+    layer 2: top view of the airbridges
+    layer 3: current injection polygons, one computation each, named by a
+             GDS label ("IN_A", "IN_B")
+    layer 4: disks returning the current to ground
+    layer 5: surfaces where the magnetic flux is wanted, named by a label
+    layer 6: Josephson junction rectangles, with a label "EJ=20GHz"
 
-Usage :  python -m scdc.make_example_gds example.gds
+Usage:
+
+    python -m scdc.make_example_gds example.gds
+    python make_example_gds.py example.gds     # flat folder
 """
 
 import sys
@@ -19,16 +20,45 @@ import gdstk
 
 
 def disk(cx, cy, r, layer, n=96):
+    """Return a polygon that approximates a disk.
+
+    Args:
+        cx: Centre x (um).
+        cy: Centre y (um).
+        r: Radius (um).
+        layer: GDS layer.
+        n: Number of vertices.
+
+    Returns:
+        gdstk.Polygon.
+    """
     t = np.linspace(0, 2 * np.pi, n, endpoint=False)
     return gdstk.Polygon(np.column_stack([cx + r * np.cos(t),
                                           cy + r * np.sin(t)]), layer=layer)
 
 
 def rect(x0, y0, x1, y1, layer):
+    """Return an axis-aligned rectangle.
+
+    Args:
+        x0: Left x (um).
+        y0: Bottom y (um).
+        x1: Right x (um).
+        y1: Top y (um).
+        layer: GDS layer.
+
+    Returns:
+        gdstk.Polygon.
+    """
     return gdstk.Polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], layer=layer)
 
 
 def build(path="example.gds"):
+    """Write the demonstration layout: a 200 um x 120 um chip.
+
+    Args:
+        path: Output GDS file.
+    """
     lib = gdstk.Library(unit=1e-6, precision=1e-9)
     cell = lib.new_cell("TOP")
 

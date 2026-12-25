@@ -1,6 +1,11 @@
-"""
-validation.py -- Comparaison du noyau physique a des resultats analytiques.
-Ne necessite ni gdstk, ni shapely, ni triangle.
+"""Compare the physical kernel with analytical results.
+
+The script needs neither gdstk, shapely nor triangle. It builds its meshes
+itself and prints eleven checks: sheet-to-loop mutual inductance, kinetic
+inductance of a track, Meissner current profile, airbridge current
+conservation, imposed fluxoid, pFFT against dense assembly, junction patch,
+and four checks in an applied field. It runs its checks at import time and
+reports numbers without asserting pass or fail.
 
     python validation.py
 """
@@ -20,6 +25,19 @@ except ImportError:                      # fichiers a plat, sans package
 
 # ---------------------------------------------------------------- maillages
 def rect_mesh(x0, x1, y0, y1, nx, ny):
+    """Return a structured triangle mesh of a rectangle.
+
+    Args:
+        x0: Left x (um).
+        x1: Right x (um).
+        y0: Bottom y (um).
+        y1: Top y (um).
+        nx: Number of cells along x.
+        ny: Number of cells along y.
+
+    Returns:
+        Tuple (points (N, 2) in um, triangles (M, 3)).
+    """
     xs = np.linspace(x0, x1, nx + 1)
     ys = np.linspace(y0, y1, ny + 1)
     X, Y = np.meshgrid(xs, ys, indexing='ij')
@@ -34,6 +52,17 @@ def rect_mesh(x0, x1, y0, y1, nx, ny):
 
 
 def annulus_mesh(r_in, r_out, nr, nt):
+    """Return a structured triangle mesh of an annulus centred on the origin.
+
+    Args:
+        r_in: Inner radius (um).
+        r_out: Outer radius (um).
+        nr: Number of cells along the radius.
+        nt: Number of cells along the angle.
+
+    Returns:
+        Tuple (points (N, 2) in um, triangles (M, 3)).
+    """
     rs = np.linspace(r_in, r_out, nr + 1)
     ts = np.linspace(0, 2 * np.pi, nt, endpoint=False)
     pts = np.array([[r * np.cos(t), r * np.sin(t)] for r in rs for t in ts])
@@ -47,7 +76,16 @@ def annulus_mesh(r_in, r_out, nr, nt):
 
 
 def maxwell_M(a, b, z):
-    """Mutuelle entre deux spires filiformes coaxiales."""
+    """Return the mutual inductance of two coaxial filament loops (Maxwell).
+
+    Args:
+        a: Radius of the first loop (um).
+        b: Radius of the second loop (um).
+        z: Axial distance (um).
+
+    Returns:
+        Mutual inductance in H.
+    """
     k2 = 4 * a * b / ((a + b) ** 2 + z ** 2)
     k = np.sqrt(k2)
     return MU0 * np.sqrt(a * b) * ((2/k - k) * ellipk(k2) - (2/k) * ellipe(k2))
@@ -143,6 +181,18 @@ sol = solve_currents(asm, [Terminal(src, I), Terminal(snk, -I)], ct,
 
 
 def cut(K, x, sheet):
+    """Return the x current crossing the section at x of one sheet.
+
+    Uses the module-level assembly of the airbridge test.
+
+    Args:
+        K: (n_tri, 2) sheet current density (A/um).
+        x: Position of the section (um); triangles within 0.5 um are averaged.
+        sheet: Sheet index.
+
+    Returns:
+        Current in A.
+    """
     t = asm.tri_offset[sheet]
     n = len(asm.sheets[sheet].triangles)
     cc, aa = asm.centroid[t:t+n], asm.area[t:t+n]
@@ -242,8 +292,17 @@ from scipy.spatial import Delaunay
 
 
 def disk_mesh(R, nr, grade=1.0, c=(0.0, 0.0)):
-    """Disk of radius R, nr rings of nodes, spacing graded towards the edge
-    for grade > 1."""
+    """Return a Delaunay mesh of a disk, with rings of nodes.
+
+    Args:
+        R: Radius (um).
+        nr: Number of rings.
+        grade: Above 1, the ring spacing is graded towards the edge.
+        c: Centre (um).
+
+    Returns:
+        Tuple (points (N, 2) in um, triangles (M, 3)).
+    """
     s = np.linspace(0, 1, nr + 1)
     rs = R * (1 - (1 - s) ** grade)
     dr = np.diff(rs)

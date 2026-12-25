@@ -1,22 +1,33 @@
-"""
-near_pairs.py -- Recherche des paires proches sans listes Python.
+"""Search of the near pairs without Python lists.
 
-query_ball_point renvoie une liste de listes d'entiers Python, soit environ
-36 octets par paire (objet int + pointeur). Sur un maillage gradue ou un
-grand triangle voisin d'une zone fine a plusieurs dizaines de milliers de
-voisins, cela atteint des dizaines de Go. Ici :
+query_ball_point returns a list of lists of Python integers, about 36 bytes per
+pair (int object + pointer). On a graded mesh, where a large triangle next to a
+fine area has tens of thousands of neighbours, this reaches tens of GB. Here:
 
-  1. comptage des paires (return_length=True, aucune liste) et estimation
-     memoire affichee avant toute allocation ;
-  2. extraction par classes de rayon avec sparse_distance_matrix en sortie
-     ndarray (24 octets par paire, tableaux numpy contigus), classe par classe.
+1. the pairs are counted (return_length=True, no list) and the memory estimate
+   is printed before any allocation;
+2. they are extracted by classes of radius with sparse_distance_matrix and an
+   ndarray output (24 bytes per pair, contiguous numpy arrays), one class after
+   the other.
+
+Lengths are in um. Run as a script, the module compares near_pairs with the
+list-based version on a random graded cloud.
 """
 import numpy as np
 from scipy.spatial import cKDTree
 
 
 def count_near_pairs(tree, C3, rad):
-    """Nombre de paires (i, j) avec |C_i - C_j| <= rad_i, sans symetrisation."""
+    """Count the pairs (i, j) with |C_i - C_j| <= rad_i, without symmetrisation.
+
+    Args:
+        tree: scipy cKDTree of C3.
+        C3: (n, 3) points, um.
+        rad: (n,) search radius of each point, um.
+
+    Returns:
+        (n,) int64 number of neighbours of each point, itself included.
+    """
     try:
         lens = tree.query_ball_point(C3, r=rad, workers=-1, return_length=True)
     except TypeError:
@@ -25,9 +36,16 @@ def count_near_pairs(tree, C3, rad):
 
 
 def near_pairs(C3, rad, verbose=True, nbins=8):
-    """Paires symetrisees : (i, j) retenu si d <= rad_i ou d <= rad_j.
+    """Find the symmetrised near pairs: (i, j) is kept if d <= rad_i or d <= rad_j.
 
-    Retourne (I, J) int64, incluant la diagonale, ordonnes.
+    Args:
+        C3: (n, 3) points (triangle centroid and altitude), um. n at least 1.
+        rad: (n,) positive search radius of each point, um.
+        verbose: Print the number of pairs and a memory estimate.
+        nbins: Number of radius classes, in geometric progression.
+
+    Returns:
+        Tuple (I, J) of int64 arrays, diagonal included, sorted by I then J.
     """
     n = len(C3)
     tree = cKDTree(C3)

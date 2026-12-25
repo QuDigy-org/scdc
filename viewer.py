@@ -1,28 +1,30 @@
-"""
-viewer.py -- Visualisation des courants, une carte par polygone du layer 3.
+"""Current maps, one per layer-3 polygon.
 
     python -m scdc.viewer result_solution.npz              # interactive window
     python -m scdc.viewer result_solution.npz --png out.png # all sources
     python -m scdc.viewer result_solution.npz --png out.png --map 1
 
-Interactive window, keys
+In a flat folder, use python viewer.py instead of python -m scdc.viewer.
+
+Interactive window, keys:
+
     i   next current map (next injection polygon of layer 3)
     I   previous current map
     l   toggle linear / logarithmic colour scale of |K|
-    S   recompute the streamlines on the visible area (lower-case s is
-        the matplotlib shortcut for saving the figure)
+    S   recompute the streamlines on the visible area (lower-case s is the
+        matplotlib shortcut for saving the figure)
     q   quiver (arrows) on the visible area
     c   clear streamlines and arrows
     mouse wheel or trackpad   zoom centred on the cursor (factor 1.25 per
-                              step, progressive on a trackpad), matplotlib
-                              tools for panning
+        step, progressive on a trackpad); use the matplotlib tools to pan
+
 A left click prints K, |K| and J = K/d at the clicked point.
 
-The colour scale is common to all maps of the same group, the maps of the
-injection polygons (same injected current in each source) forming one
-group, so that they can be compared when cycling with i. The response to
-the applied field B_ext (run.py --Bext), when present, is the last map and
-has its own colour scale.
+The colour scale is common to all maps of the same group. The maps of the
+injection polygons (same injected current in each) form one group, so that
+they can be compared when cycling with i. The response to the applied field
+B_ext (run.py --Bext), when present, is the last map and has its own colour
+scale.
 """
 
 from __future__ import annotations
@@ -43,6 +45,17 @@ OVERLAY_STYLE = dict(
 
 # ----------------------------------------------------------------------
 def nodal_from_tri(points, triangles, area, K):
+    """Average triangle currents at the nodes, weighted by triangle area.
+
+    Args:
+        points: (N, 2) mesh nodes (um).
+        triangles: (M, 3) node indices.
+        area: (M,) triangle areas (um^2).
+        K: (M, 2) sheet current density (A/um).
+
+    Returns:
+        (N, 2) array (A/um).
+    """
     acc = np.zeros((len(points), 2))
     w = np.zeros(len(points))
     for c in range(3):
@@ -52,14 +65,10 @@ def nodal_from_tri(points, triangles, area, K):
 
 
 class CurrentView:
-    """Map of |K| with streamlines for one sheet, holding one current map
-    per injection polygon.
+    """Map of |K| with streamlines for one sheet.
 
-    K : (n_tri, 2) for a single map, or (n_maps, n_tri, 2).
-    names : one label per map, shown in the title.
-    captions : one title per map, default "injection in <name>".
-    groups : one integer per map, the maps of a group share the colour
-             scale, default a single group.
+    The view holds one current map per injection polygon (and one for the
+    applied field, if any) and cycles through them.
     """
 
     KEYS = ("i", "I", "l", "S", "q", "c")
@@ -67,6 +76,28 @@ class CurrentView:
     def __init__(self, points, triangles, K, area, overlays=None,
                  thickness=None, title=None, log_color=False, names=None,
                  captions=None, groups=None):
+        """Build the figure.
+
+        The matplotlib key shortcuts that collide with KEYS are removed from
+        rcParams.
+
+        Args:
+            points: (N, 2) mesh nodes (um).
+            triangles: (M, 3) node indices.
+            K: (M, 2) sheet current density (A/um) for one map, or (n_maps, M, 2).
+            area: (M,) triangle areas (um^2).
+            overlays: Dictionary {kind: list of contours (um)} drawn over the map.
+            thickness: Film thickness d (um) to print J = K/d, or None.
+            title: Common title prefix.
+            log_color: Logarithmic colour scale.
+            names: One label per map, shown in the title.
+            captions: One title per map, default "injection in <name>".
+            groups: One integer per map; the maps of a group share the colour
+                scale. Default: a single group.
+
+        Raises:
+            ValueError: If names, captions or groups do not have one entry per map.
+        """
         import matplotlib.pyplot as plt
         import matplotlib.tri as mtri
         self.plt = plt
@@ -139,9 +170,15 @@ class CurrentView:
     # ------------------------------------------------------------------
     @property
     def K(self):
+        """(M, 2) sheet current density (A/um) of the current map."""
         return self.Ks[self.imap]
 
     def _load_map(self, k):
+        """Select map k (cyclic) and build its interpolators.
+
+        Args:
+            k: Map index.
+        """
         import matplotlib.tri as mtri
         self.imap = int(k) % self.n_maps
         self.vmin, self.vmax = self.scales[int(self.groups[self.imap])]
@@ -151,6 +188,11 @@ class CurrentView:
         self.iy = mtri.LinearTriInterpolator(self.T, Kn[:, 1])
 
     def _set_title(self, extra=None):
+        """Set the axes title from the caption of the current map.
+
+        Args:
+            extra: Second line, for example the clicked values.
+        """
         t = self.captions[self.imap]
         if self.n_maps > 1:
             t += f"  [{self.imap + 1}/{self.n_maps}, key i]"
@@ -161,7 +203,12 @@ class CurrentView:
         self.ax.set_title(t, fontsize=9)
 
     def set_map(self, k, redraw_lines=True):
-        """Switches to current map k (cyclic) and redraws the background."""
+        """Switch to map k (cyclic) and redraw the background.
+
+        Args:
+            k: Map index.
+            redraw_lines: If True, draw the streamlines again.
+        """
         self._load_map(k)
         self.clear_lines()
         self._draw_background()
@@ -171,11 +218,13 @@ class CurrentView:
         self.fig.canvas.draw_idle()
 
     def _norm(self):
+        """Return the matplotlib colour normalisation (linear or logarithmic)."""
         from matplotlib.colors import LogNorm, Normalize
         return LogNorm(self.vmin, self.vmax) if self.log \
             else Normalize(0.0, self.vmax)
 
     def _draw_background(self):
+        """Draw or redraw the |K| colour map (A/um) and its colour bar."""
         if self.mesh is not None:
             self.mesh.remove()
         self.mesh = self.ax.tripcolor(self.T, facecolors=self.mag,
@@ -192,6 +241,15 @@ class CurrentView:
         self.cb.set_label(lab)
 
     def _grid(self, n=500):
+        """Interpolate the current on a regular grid over the visible area.
+
+        Args:
+            n: Number of points along x.
+
+        Returns:
+            Tuple (X, Y, U, V): grid coordinates (um) and masked current
+            components (A/um).
+        """
         x0, x1 = self.ax.get_xlim()
         y0, y1 = self.ax.get_ylim()
         ny = max(40, int(n * (y1 - y0) / max(x1 - x0, 1e-9)))
@@ -206,6 +264,11 @@ class CurrentView:
         return X, Y, U, V
 
     def streamlines(self, density=2.2):
+        """Draw streamlines on the visible area.
+
+        Args:
+            density: Density passed to matplotlib streamplot.
+        """
         X, Y, U, V = self._grid()
         sp = np.ma.sqrt(U ** 2 + V ** 2)
         lw = 0.3 + 1.5 * np.clip(np.ma.filled(sp, 0.0) / self.vmax, 0, 1)
@@ -220,12 +283,18 @@ class CurrentView:
         self.artists += [p for p in self.ax.patches if id(p) not in before]
 
     def quiver(self, n=45):
+        """Draw arrows on the visible area.
+
+        Args:
+            n: Number of arrows along x.
+        """
         X, Y, U, V = self._grid(n)
         q = self.ax.quiver(X, Y, U, V, color="white", scale_units="width",
                            width=0.0025, alpha=0.9)
         self.artists.append(q)
 
     def clear_lines(self):
+        """Remove the streamlines and arrows."""
         for a in self.artists:
             try:
                 a.remove()
@@ -235,6 +304,11 @@ class CurrentView:
 
     # ------------------------------------------------------------------
     def _on_key(self, ev):
+        """Handle a key press (see the module docstring).
+
+        Args:
+            ev: Matplotlib key event.
+        """
         if ev.key == "i":
             self.set_map(self.imap + 1)
             return
@@ -255,8 +329,14 @@ class CurrentView:
         self.fig.canvas.draw_idle()
 
     def _on_scroll(self, ev):
-        """Zoom centred on the cursor. ev.step is +-1 per wheel step and may
-        be fractional on a trackpad, hence the exponential."""
+        """Zoom centred on the cursor.
+
+        ev.step is +-1 per wheel step and may be fractional on a trackpad, hence
+        the exponential. The zoom stops at a width of about one mesh cell.
+
+        Args:
+            ev: Matplotlib scroll event.
+        """
         if ev.inaxes != self.ax or ev.xdata is None:
             return
         step = getattr(ev, "step", 0.0)
@@ -275,6 +355,14 @@ class CurrentView:
         self.fig.canvas.draw_idle()
 
     def _on_click(self, ev):
+        """Print and show the current at the clicked point.
+
+        K is in A/um, J = K/d in A/um^2 and A/cm^2.
+
+        Args:
+            ev: Matplotlib mouse event; only the left button is used, and nothing
+                happens while a toolbar tool is active.
+        """
         if ev.inaxes != self.ax or ev.button != 1 or \
                 self.fig.canvas.toolbar.mode:
             return
@@ -292,12 +380,23 @@ class CurrentView:
         self.fig.canvas.draw_idle()
 
     def save(self, filename, dpi=190, density=2.4):
+        """Draw the streamlines and save the figure.
+
+        Args:
+            filename: Output image path.
+            dpi: Resolution.
+            density: Streamline density.
+
+        Returns:
+            filename.
+        """
         self.streamlines(density)
         self.fig.tight_layout()
         self.fig.savefig(filename, dpi=dpi)
         return filename
 
     def show(self):
+        """Draw the streamlines and open the interactive window."""
         self.streamlines()
         self.fig.tight_layout()
         self.plt.show()
@@ -305,9 +404,19 @@ class CurrentView:
 
 # ----------------------------------------------------------------------
 def load_npz(path):
-    """Loads a *_solution.npz file. K is returned as (n_maps, n_tri, 2),
-    files written before the multi-source version (K of shape (n_tri, 2))
-    are accepted."""
+    """Load a *_solution.npz file, layer-1 sheet only.
+
+    Files written before the multi-source version (K of shape (n_tri, 2)) are
+    accepted. The field response, if present, is appended as the last map.
+
+    Args:
+        path: Path of the npz file.
+
+    Returns:
+        Dictionary with points (um), triangles, K ((n_maps, n_tri, 2), A/um),
+        names, captions, groups, area (um^2), overlays, thickness (um, 0 or
+        None if unknown), Lambda (um) and current (A).
+    """
     d = np.load(path, allow_pickle=False)
     ov = json.loads(str(d["overlays"])) if "overlays" in d else {}
     sel = d["tri_sheet"] == 0
@@ -337,6 +446,15 @@ def load_npz(path):
 
 
 def main(argv=None):
+    """Run the viewer from the command line.
+
+    Args:
+        argv: List of arguments, None for sys.argv[1:].
+
+    Raises:
+        SystemExit: On a wrong command line.
+        FileNotFoundError: If the npz file does not exist.
+    """
     import argparse
     import re
     p = argparse.ArgumentParser(

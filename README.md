@@ -14,6 +14,19 @@ terminal and an equivalent command where every option is explicit.
 
 All lengths are in micrometres, currents in amperes, fluxes in webers.
 
+## Documentation
+
+The user guide, the theory, the examples and the API reference are in
+[docs/](docs/index.md). Build the site with `python -m mkdocs serve` from this
+folder (packages `mkdocs-material`, `mkdocstrings-python`, `mkdocs-gen-files`,
+`mkdocs-literate-nav` and `mkdocs-section-index`).
+
+Two corrections to the commands of this README, for version 1.0.0:
+
+- on `example.gds`, `--seg 1.5` stops with "a single contact region"; use
+  `--seg 0.45`;
+- `run.py` ignores the variable `SCDC_BACKEND`; use `--backend`.
+
 ---
 
 ## 1. Layer convention
