@@ -36,17 +36,17 @@ import scipy.sparse.linalg as spla
 from scipy.spatial import cKDTree
 
 try:
-    from .core import (Assembly, MU0, PHI0, resistive_field, stream_operator,
-                       build_dof_map)
-    from .solver import (Solution, _node_loads, _fundamental_cycles,
+    from .core import Assembly, MU0, PHI0, resistive_field
+    from .solver import (Solution, _node_loads, _contact_loads,
+                         current_basis, merge_groups, _fundamental_cycles,
                          contact_current_operator, contact_currents,
                          _pillar_block)
     from .accel import get_backend
     from .near_pairs import near_pairs
 except ImportError:
-    from core import (Assembly, MU0, PHI0, resistive_field, stream_operator,
-                      build_dof_map)
-    from solver import (Solution, _node_loads, _fundamental_cycles,
+    from core import Assembly, MU0, PHI0, resistive_field
+    from solver import (Solution, _node_loads, _contact_loads,
+                        current_basis, merge_groups, _fundamental_cycles,
                         contact_current_operator, contact_currents,
                         _pillar_block)
     from accel import get_backend
@@ -306,7 +306,7 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         loads += _node_loads(asm, t.nodes, t.current, terminal_profile)
     if abs(loads.sum()) > 1e-12 * max(1.0, np.abs(loads).sum()):
         raise ValueError("terminal currents do not sum to zero")
-    merge = [np.concatenate([c.nodes_a, c.nodes_b]) for c in contacts]
+    merge = merge_groups(contacts)
     Sstiff = asm.stiffness()
     if np.any(loads):
         kseed = resistive_field(asm, loads, merge_groups=merge, K_stiff=Sstiff)
@@ -322,12 +322,11 @@ def solve_currents_fast(asm: Assembly, terminals, contacts=(), fluxoid=None,
         f = np.zeros(asm.n_nodes)
         for k, s in cyc:
             c = contacts[k]
-            f -= _node_loads(asm, c.nodes_a, s, "uniform")
-            f += _node_loads(asm, c.nodes_b, s, "uniform")
+            f -= _contact_loads(asm, c, c.nodes_a, s)
+            f += _contact_loads(asm, c, c.nodes_b, s)
         B[:, :, ci] = resistive_field(asm, f, merge_groups=None, K_stiff=Sstiff)
 
-    node_dof, ndof, hole_dofs, loops = build_dof_map(asm)
-    Cx, Cy = stream_operator(asm, node_dof, ndof)
+    node_dof, ndof, hole_dofs, loops, Cx, Cy = current_basis(asm, contacts)
     ntot = ndof + nloop
     if verbose:
         print(f"  {asm.n_tri} triangles, {ndof} dofs, {len(hole_dofs)} holes, "

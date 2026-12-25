@@ -1,7 +1,7 @@
 # User guide
 
 This guide goes from the installation to a checked result. The numbers that it
-quotes were obtained with version 1.0.0 on the GDS written by
+quotes were obtained with version 2.0.0 on the GDS written by
 `make_example_gds.py`, unless said otherwise.
 
 ## 1. Installation
@@ -69,9 +69,9 @@ The run takes well under a minute on a laptop and prints, among other things:
 ```text
   mutual-inductance matrix M = Phi/I (pH), rows = surfaces, columns = sources
                         IN_A          IN_B
-  L0                 0.10260       0.06220
-  HOLE               0.00975       0.01260
-  BRIDGE_AREA       -0.13509      -0.52480
+  L0                -0.04197      -0.01873
+  HOLE               0.00968       0.01216
+  BRIDGE_AREA       -0.23639      -0.65044
 ```
 
 These values are **not converged** yet: the next sections show how to check and
@@ -168,9 +168,9 @@ there. On the example, at `--seg 0.45`:
 
 | Surface, source `IN_A` | `--seg-max` default (13.5 µm) | `--seg-max 3` |
 |---|---|---|
-| `L0` | 0.1026 pH | −0.0154 pH |
-| `HOLE` | 0.00975 pH | 0.00969 pH |
-| `BRIDGE_AREA` | −0.135 pH | −0.167 pH |
+| `L0` | −0.0420 pH | 0.0357 pH |
+| `HOLE` | 0.00968 pH | 0.00995 pH |
+| `BRIDGE_AREA` | −0.236 pH | −0.242 pH |
 
 ### Check the convergence
 
@@ -193,16 +193,17 @@ The result, in pH (columns: the three meshes and the extrapolation):
 
 | Surface, source | 0.45 µm | 0.3 µm | 0.2 µm | $M(\infty)$ |
 |---|---|---|---|---|
-| `L0`, `IN_A` | 0.0114 | 0.0013 | −0.0005 | −0.0042 |
-| `HOLE`, `IN_A` | 0.0110 | 0.0101 | 0.0102 | 0.0104 |
-| `HOLE`, `IN_B` | 0.0152 | 0.0133 | 0.0133 | 0.0133 |
-| `BRIDGE_AREA`, `IN_A` | −0.159 | −0.174 | −0.171 | −0.166 |
-| `BRIDGE_AREA`, `IN_B` | −0.555 | −0.569 | −0.568 | −0.565 |
+| `L0`, `IN_A` | −0.0024 | 0.0192 | −0.0124 | −0.0755 |
+| `HOLE`, `IN_A` | 0.0112 | 0.0106 | 0.0110 | 0.0117 |
+| `HOLE`, `IN_B` | 0.0154 | 0.0137 | 0.0144 | 0.0158 |
+| `BRIDGE_AREA`, `IN_A` | −0.236 | −0.237 | −0.239 | −0.244 |
+| `BRIDGE_AREA`, `IN_B` | −0.661 | −0.662 | −0.664 | −0.670 |
 
-`HOLE` and `BRIDGE_AREA` change by less than 2 % between the two finest meshes.
+`BRIDGE_AREA` changes by about 1 % between the two finest meshes, `HOLE` by 3 to 5 %.
 `L0` lies entirely on continuous metal: its true flux is close to zero, and what
-you see is the discretisation noise, about $10^{-3}$ pH here. A relative change
-means nothing for such a term.
+you see is the discretisation noise, about $10^{-2}$ pH here. A relative change
+means nothing for such a term, nor does its extrapolation. The noise comes from the
+interior triangles: with `--seg-max 1` it is about $10^{-3}$ pH.
 
 The extrapolation uses the order 1 unless it can fit one (see the `p` column of
 `conv_convergence.md`). Judge the result from the change between the two finest
@@ -252,7 +253,11 @@ a warning says that no static solution exists: lower `--current` or `--Bext`.
 
 A polygon of layer 2 is the top view of a bridge. It is a sheet at the height
 `--bridge-height` (default 3 µm), and its feet are the areas where it overlaps
-the metal of layer 1.
+the metal of layer 1. Draw the feet with the size that they have on the chip, and
+inside the metal: a strip of the bridge that goes beyond the edge of the metal is a
+sheet at the height of the bridge, also beside a foot. On a line 1 µm wide with a
+bridge 1.2 µm wide, 30 µm feet and a height of 10 µm, the two strips take a third of
+the current and a mutual inductance is 6 % low (0.7 % at a height of 3 µm).
 
 - `--bridge-feet ends` (default): only the two overlap areas furthest apart are
   feet. The bridge flies over the others, for example the centre conductor of a
@@ -264,19 +269,28 @@ the metal of layer 1.
   `--bridge-thickness` and `--bridge-lambda`. With `--Lsq` for layer 1, give
   **both** `--bridge-thickness` and `--bridge-lambda`, or `--bridge-Lsq`.
 
-A foot is one single node of the model: the current crosses its whole area at no
-energy cost, as in a perfect short of the film below. Where the bridge is the only
-path, **no current is computed under a foot**, and its flux is missing from the
-inductances. Do not draw a large foot with its full contact area: draw an overlap
-of about 1 µm, keep the inner edge of the foot where the real one is, and keep the
-overlap several mesh segments long. In
-[example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) a mutual
-inductance is 46 % low with 22 µm feet and 2 % low with 1 µm feet (one geometry
-tested). The share of a current between a bridge and the film beside it also
-depends on the drawn overlap (example 6). If the program warns that a bridge has
-only one foot, do not use the result: the foot still shorts the film.
+`--bridge-contact` chooses the model of a foot:
 
-Each foot is joined to the plane by a vertical **pillar** of square base
+- `edge` (default): the foot lies on the film. The film carries the current under
+  the foot, and the current climbs along the edge of the film under the bridge.
+- `foot`: the whole foot is one node of the model, as until version 1.0.0. **No
+  current is computed under a foot**, and its flux is missing. In
+  [example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) a mutual
+  inductance is 46 % low with 22 µm feet, against 0.7 % with `edge`. Use it only to
+  reproduce an older result.
+
+If the slot is narrower than the bridge, the two feet are one region. The program
+prints that the bridge has only one foot. The result is valid with `edge`, but the
+current printed for the contact is the net one (example 6).
+
+A bridge can pass over a junction, also when the junction starts at the edge of a
+foot: the current then divides between the two.
+
+With `edge`, a part of a bridge narrower than 0.01 µm (or twice `--min-seg`, if this
+is larger) is ignored, because the rounding of the contours gives such strips. The
+program prints a warning when the whole opening under a bridge is that narrow.
+
+Each contact has a vertical **pillar** of square base
 `--pillar-side` (default 30 µm) and height `--pillar-height` (default the bridge
 height), with self and mutual inductances.
 
@@ -288,7 +302,7 @@ height), with self and mutual inductances.
     (perfect vertical contacts) for low airbridges. Keep the pillars for tall
     structures such as wire bonds (a 200 µm pillar of side 30 µm: 89 pH).
 
-The report gives the current of each foot, upward positive.
+The report gives the current of each contact, upward positive.
 
 ## 8. Ground returns
 
@@ -342,8 +356,8 @@ metal keeps no flux, $C \approx 0$. The effective area of a surface is $C A$.
 6. **Flux surfaces**, **pillar currents**, **junctions**, **output files** and,
    in an appendix, the value and origin of **every option**.
 
-Read the warnings of the console too: some (feet not resolved by the mesh, pads
-without mesh node) appear only there.
+Read the warnings of the console too: some (a bridge that is ignored or not
+connected, pads without mesh node) appear only there.
 
 Look at a current map in a window, or write images:
 
@@ -409,6 +423,7 @@ without GDS. See the [API reference](api_reference/run.md).
 | `--bridge-Lsq` | none | Sheet inductance of the bridges (pH/square) |
 | `--bridge-thickness`, `--bridge-lambda` | as layer 1 | Bridge film (µm) |
 | `--bridge-feet` | `ends` | `ends` or `all` |
+| `--bridge-contact` | `edge` | `edge` (the film carries the current under a foot) or `foot` (a foot is one node) |
 | `--bridge-shape` | `rect` | `rect` or `exact` |
 | `--bridge-snap-angle` | 0.5 | Alignment of tilted bridges (degrees) |
 | `--pillar-side` | 30.0 | Side of the pillar base (µm) |
@@ -440,6 +455,7 @@ without GDS. See the [API reference](api_reference/run.md).
 |---|---|---|
 | Fewer surfaces (or sources) than drawn | Overlapping polygons of one layer are merged | Leave a gap between them |
 | Flux under a low airbridge changes with `--seg-max` | Default interior triangles, up to 30 × seg, are too coarse | Set `--seg-max` to a few µm and check the convergence |
+| Bridge result different from version 1.0.0 | A foot was one node: no current under it | Keep `edge`; `--bridge-contact foot` gives the old value |
 | Pillar inductance that looks wrong | Formula valid for height ≫ side; default side 30 µm | `--no-pillars` for low airbridges |
 | Empty result, huge chip, or meshing that never ends | GDS not in µm | `--scale` (metres: `--scale 1e6`) |
 | Current in the slots instead of the metal | Layer 1 drawn as "metal removed" | Draw the metal, see [Preparing a GDS](#3-preparing-a-gds) |

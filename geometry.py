@@ -420,7 +420,8 @@ def _pslg_lines(lines, tol=1e-7):
 
 
 def triangulate(geom, seg_len, extra_rings=(), min_angle=28.0, quiet=True,
-                refine=(), spacing=None, seg_max=None, seg_far=None):
+                refine=(), spacing=None, seg_max=None, seg_far=None,
+                keep_boundary=False):
     """Mesh a shapely geometry with Triangle, with grading.
 
     Args:
@@ -441,6 +442,7 @@ def triangulate(geom, seg_len, extra_rings=(), min_angle=28.0, quiet=True,
         seg_far: Coarsest spacing reached by spacing (um), used by the first
             subdivision pass. None takes the maximum of spacing over the edge
             midpoints.
+        keep_boundary: If True, Triangle adds no vertex on the outer boundary.
 
     Returns:
         Tuple (vertices, triangles): a (V, 2) array in um and a (T, 3) array
@@ -479,6 +481,8 @@ def triangulate(geom, seg_len, extra_rings=(), min_angle=28.0, quiet=True,
                                  for (x, y, s) in refine], dtype=float)
         flags += "a" if not seg_max else ""
         flags += "A"
+    if keep_boundary:
+        flags += "Y"
     if quiet:
         flags += "Q"
     try:
@@ -543,6 +547,245 @@ def _select_feet(parts, mode="ends"):
     keep = [parts[i], parts[j]]
     drop = [p for k, p in enumerate(parts) if k not in (i, j)]
     return keep, drop
+
+
+def _raised_parts(bridge, feet, width):
+    """Return the parts of a bridge that do not lie on its feet.
+
+    Args:
+        bridge: Shapely polygon of the bridge (um).
+        feet: List of shapely polygons, the feet of this bridge.
+        width: Parts, or arms of a part, narrower than this width (um) are
+            dropped: they come from a small misalignment of two contours.
+
+    Returns:
+        List of polygons.
+    """
+    from shapely.ops import unary_union
+    out = []
+    e = 0.5 * width
+    for p in _as_polygon_list(bridge.difference(unary_union(feet))):
+        q = p.buffer(-e, join_style=2)
+        if q.is_empty:
+            continue
+        q = q.buffer(e, join_style=2)
+        # a spike has no area but it has a length
+        same = p.area - q.area < e * e and p.length - q.length < e
+        out += [p] if same else _as_polygon_list(q)
+    return out
+
+
+def _edit_rings(geom, func):
+    """Apply a function to every ring of a polygon or multipolygon.
+
+    Args:
+        geom: Shapely polygon or multipolygon.
+        func: Function (N, 2) array -> (M, 2) array, rings without repeated end.
+
+    Returns:
+        Polygon or multipolygon.
+    """
+    from shapely.geometry import MultiPolygon, Polygon
+    out = []
+    for p in _as_polygon_list(geom):
+        r = [func(np.asarray(x.coords)[:-1]) for x in [p.exterior, *p.interiors]]
+        out.append(Polygon(r[0], r[1:]))
+    return out[0] if len(out) == 1 else MultiPolygon(out)
+
+
+def _insert_vertices(ring, pts, tol):
+    """Insert the points that lie on a ring as vertices of this ring.
+
+    Args:
+        ring: (N, 2) vertices of a closed ring, without repeated end.
+        pts: (P, 2) points.
+        tol: Largest distance (um) from a point to the ring. A point closer than
+            tol to a vertex is not inserted.
+
+    Returns:
+        (M, 2) array.
+    """
+    new = {}
+    a, d = ring, np.roll(ring, -1, axis=0) - ring
+    L2 = np.maximum((d ** 2).sum(axis=1), 1e-300)
+    for p in np.atleast_2d(pts):
+        if np.min(((ring - p) ** 2).sum(axis=1)) < tol ** 2:
+            continue
+        t = np.clip(((p - a) * d).sum(axis=1) / L2, 0.0, 1.0)
+        h2 = ((a + t[:, None] * d - p) ** 2).sum(axis=1)
+        k = int(np.argmin(h2))
+        if h2[k] < tol ** 2:
+            new.setdefault(k, []).append((t[k], p))
+    if not new:
+        return ring
+    out = []
+    for k in range(len(ring)):
+        out.append(ring[k])
+        out += [p for _, p in sorted(new.get(k, []), key=lambda x: x[0])]
+    return np.array(out)
+
+
+def _align_to_metal(parts, metal, tol):
+    """Give the raised parts and the metal the same vertices where they meet.
+
+    A corner of a raised part that lies on the edge of the metal is moved to the
+    nearest vertex of the metal within tol, or else becomes a vertex of the
+    metal.
+
+    Args:
+        parts: List of polygons, the raised parts of the bridges (um).
+        metal: List of polygons or multipolygons (um): the film, then the
+            junctions, whose contours lie inside the film.
+        tol: Distance (um).
+
+    Returns:
+        Tuple (parts, metal) of lists.
+    """
+    from scipy.spatial import cKDTree
+    if not parts:
+        return parts, metal
+    V = np.vstack([r for g in metal for r in _rings(g)])
+    tree = cKDTree(V)
+
+    def snap(ring):
+        """Move the vertices of a ring to the vertices of the metal within tol."""
+        d, k = tree.query(ring)
+        q = np.where((d < tol)[:, None], V[k], ring)
+        keep = np.linalg.norm(q - np.roll(q, 1, axis=0), axis=1) > 0
+        return q[keep]
+
+    parts = [_edit_rings(p, snap) for p in parts]
+    P = np.vstack([r for p in parts for r in _rings(p)])
+    P = np.unique(P[tree.query(P)[0] > 0], axis=0)
+
+    def insert(ring):
+        """Insert in a ring of the metal the corners that lie on it."""
+        lo, hi = ring.min(axis=0) - tol, ring.max(axis=0) + tol
+        near = P[np.all((P >= lo) & (P <= hi), axis=1)]
+        return _insert_vertices(ring, near, min(tol, 1e-3)) if len(near) else ring
+
+    return parts, [_edit_rings(g, insert) for g in metal]
+
+
+def _covered_fraction(geom, V, T):
+    """Return the fraction of the area of each triangle that a geometry covers.
+
+    Args:
+        geom: Polygon or multipolygon (um).
+        V: (N, 2) mesh vertices (um).
+        T: (M, 3) mesh triangles.
+
+    Returns:
+        (M,) array between 0 and 1.
+    """
+    import shapely
+    tri = shapely.polygons(V[T])
+    shapely.prepare(geom)
+    out = shapely.contains(geom, tri).astype(float)
+    k = np.where((out == 0) & shapely.intersects(geom, tri))[0]
+    out[k] = shapely.area(shapely.intersection(tri[k], geom)) / shapely.area(tri[k])
+    return out
+
+
+def _lift_lines(part, foot, V, edges, tol=1e-3):
+    """Find the lines of the film mesh along which a raised part leaves its foot.
+
+    Args:
+        part: Polygon of the raised part (um).
+        foot: Polygon of the foot (um).
+        V: (N, 2) vertices of the film mesh (um).
+        edges: Tuple (e, inside) of the boundary edges of the film mesh without
+            its junctions: (E, 2) node indices and (E, 2) points just inside the
+            film, one per edge.
+        tol: Distance (um) under which an edge lies on the contour of the part.
+
+    Returns:
+        List of (nodes, closed): node indices in order along each line, and True
+        for a closed line, whose first node is not repeated.
+    """
+    import shapely
+    e, inside = edges
+    x0, y0, x1, y1 = part.bounds
+    p, q = V[e[:, 0]], V[e[:, 1]]
+    m = 0.5 * (p + q)
+    k = np.where((m[:, 0] > x0 - tol) & (m[:, 0] < x1 + tol)
+                 & (m[:, 1] > y0 - tol) & (m[:, 1] < y1 + tol))[0]
+    for pts in (m, p, q):
+        k = k[shapely.distance(part.boundary, shapely.points(pts[k])) < tol]
+    k = k[shapely.distance(foot, shapely.points(inside[k])) < tol]
+    nxt = {}
+    for a, b in e[k]:
+        nxt.setdefault(int(a), []).append(int(b))
+        nxt.setdefault(int(b), []).append(int(a))
+    lines, seen = [], set()
+    # the ends of the open lines first, then what is left is closed
+    for start in sorted(nxt, key=lambda n: len(nxt[n])):
+        if start in seen:
+            continue
+        line, cur = [start], start
+        seen.add(start)
+        while True:
+            step = [n for n in nxt[cur] if n not in seen]
+            if not step:
+                break
+            cur = step[0]
+            seen.add(cur)
+            line.append(cur)
+        lines.append((np.array(line), len(line) > 2 and start in nxt[cur]))
+    return lines
+
+
+def _mesh_raised_part(part, lines, seg_len, spacing, seg_far, tol=1e-3):
+    """Mesh the raised part of a bridge with the nodes of the film on its feet.
+
+    Args:
+        part: Polygon of the raised part (um).
+        lines: List of (points, closed), the nodes of the film mesh in order along
+            each contact line (um). They become nodes of the part, and the
+            contact lines get no other node.
+        seg_len: Reference length of the boundary segments (um).
+        spacing: Function giving the local length of the boundary segments (um).
+        seg_far: Longest boundary segment of the film (um). The long edges are
+            first cut at this length, so that the local length is read along them.
+        tol: Distance (um) under which two points are the same.
+
+    Returns:
+        Tuple (vertices, triangles, match): the mesh, and the index of the node of
+        the part at each point of the lines, one line after the other.
+
+    Raises:
+        RuntimeError: If a node of the film has no node of the part at its place.
+    """
+    from scipy.spatial import cKDTree
+    if not lines:
+        V, T = triangulate(part, seg_len, spacing=spacing)
+        return V, T, np.zeros(0, dtype=int)
+    on = np.vstack([q for q, _ in lines])
+    middles = cKDTree(np.vstack([0.5 * (q + np.roll(q, -1, axis=0))[:len(q) - (not closed)]
+                                 for q, closed in lines]))
+    part = _edit_rings(part, lambda r: _insert_vertices(r, on, tol))
+
+    def local(p):
+        """Spacing of the boundary, infinite between two nodes of a contact line."""
+        s = np.array(spacing(p), dtype=float)
+        s[middles.query(p)[0] < tol] = np.inf
+        return s
+
+    def coarse(p):
+        """Longest segment of the film, infinite on a contact line."""
+        return np.where(middles.query(p)[0] < tol, np.inf, seg_far)
+
+    part = _edit_rings(part, lambda r: _densify_lines(
+        [np.vstack([r, r[:1]])], coarse)[0][:-1])
+    V, T = triangulate(part, seg_len, spacing=local, seg_far=None,
+                       keep_boundary=True)
+    d, match = cKDTree(V).query(on)
+    if np.max(d) > tol:
+        raise RuntimeError("a bridge and the film do not share their nodes at "
+                           f"({on[np.argmax(d)][0]:.3f}, {on[np.argmax(d)][1]:.3f})"
+                           " um, use bridge_contact='foot' or change --seg")
+    V[match] = on
+    return V, T, match
 
 
 # distance moyenne geometrique du contour d'un carre de cote a avec lui-meme
@@ -610,7 +853,7 @@ def pillar_mutual_inductance(dist, height, mu0=4.0e-13 * np.pi):
                                          - np.sqrt(1 + 1 / (r * r)) + 1 / r)
 
 
-def pillar_inductance_matrix(centers, side, height, lambda_L=None):
+def pillar_inductance_matrix(centers, side, height, lambda_L=None, min_dist=0.0):
     """Return the matrix of the pillar self and mutual inductances.
 
     The pillar energy is (1/2) I^T L I, I_k being the current flowing up
@@ -623,6 +866,9 @@ def pillar_inductance_matrix(centers, side, height, lambda_L=None):
         side: Side of the square section (um).
         height: Pillar height (um).
         lambda_L: London penetration depth (um), None for no kinetic term.
+        min_dist: Smallest distance (um) used in the mutual inductances. The
+            geometric mean distance of the section keeps the mutual inductance
+            of two overlapping pillars below their self-inductance.
 
     Returns:
         (n, n) array in H.
@@ -634,7 +880,7 @@ def pillar_inductance_matrix(centers, side, height, lambda_L=None):
         return L
     d = np.linalg.norm(centers[:, None, :] - centers[None, :, :], axis=2)
     off = ~np.eye(n, dtype=bool)
-    L[off] = pillar_mutual_inductance(d[off], height)
+    L[off] = pillar_mutual_inductance(np.maximum(d[off], min_dist), height)
     L[np.diag_indices(n)] = pillar_self_inductance(side, height, lambda_L)
     return L
 
@@ -824,7 +1070,8 @@ def build_model(gds_path, *,
                 junction_default=None, junction_file=None, min_seg=None,
                 pad_tol=None, bridge_height=3.0, bridge_thickness=None,
                 bridge_lambda=None, bridge_L_square=None,
-                bridge_feet="ends", pillar_side=30.0, pillar_height=None,
+                bridge_feet="ends", bridge_contact="edge",
+                pillar_side=30.0, pillar_height=None,
                 pillar_lambda=None, pillars=True,
                 cell=None, scale=1.0,
                 current=1e-3, ground_resistances=None, require_sources=True,
@@ -854,7 +1101,14 @@ def build_model(gds_path, *,
 
     Bridges (layer 2): the polygon is the top view of the bridge. Its feet are
     the connected components of bridge and metal overlap selected by
-    bridge_feet. Each foot is tied to the plane by a vertical pillar of square
+    bridge_feet. With bridge_contact "edge" a foot lies on the film: the film
+    carries the current under the foot, with the sheet inductance of the two
+    layers in parallel, and only the part of the bridge that is not on a foot is
+    a sheet at bridge_height. The current climbs along the edge of the film under
+    the bridge, and its distribution along this edge is part of the solution.
+    With "foot" (behaviour until version 1.0.0) the whole foot is one node of the
+    network: the current jumps from one side of the foot to the other and the
+    field of this length is missing. Each contact is a vertical pillar of square
     section pillar_side and height pillar_height, whose self and mutual
     inductances are returned in pillar_L. With bridge_shape "rect" each
     polygon is first replaced by its closest rectangle (rectfit.py).
@@ -898,6 +1152,8 @@ def build_model(gds_path, *,
             bridge_thickness and bridge_lambda are all None, the bridges take
             the Lambda of layer 1.
         bridge_feet: "ends" (two furthest overlaps) or "all".
+        bridge_contact: "edge" (the current climbs along the edge of the film
+            under the bridge) or "foot" (the whole foot is one node).
         pillar_side: Side of the square pillar section (um).
         pillar_height: Pillar height (um), None for bridge_height.
         pillar_lambda: London depth of the pillar kinetic term (um), None for
@@ -923,10 +1179,10 @@ def build_model(gds_path, *,
 
     Raises:
         ValueError: If Lambda is not defined, a required layer is empty,
-            bridge_shape is unknown, an injection polygon does not overlap the
-            metal or holds no mesh node, a junction has no parameters or a single
-            electrode, the number of resistances is wrong or a source has no
-            return path.
+            bridge_shape or bridge_contact is unknown, an injection polygon does
+            not overlap the metal or holds no mesh node, a junction has no
+            parameters or a single electrode, the number of resistances is wrong
+            or a source has no return path.
         RuntimeError: If Triangle fails.
     """
     import json
@@ -990,6 +1246,8 @@ def build_model(gds_path, *,
     bridges = _as_polygon_list(brg_geo)
     if bridge_shape not in ("rect", "exact"):
         raise ValueError("bridge_shape must be 'rect' or 'exact'")
+    if bridge_contact not in ("edge", "foot"):
+        raise ValueError("bridge_contact must be 'edge' or 'foot'")
     bridge_fits = None
     if bridges and bridge_shape == "rect":
         bridges, bridge_fits = _rectify_bridges(
@@ -1045,33 +1303,59 @@ def build_model(gds_path, *,
             raise ValueError(f"injection polygon '{nm}' does not overlap the "
                              f"metal of layer {layer_metal}")
     gnd_c = [g.intersection(metal) for g in gnd_s]
+    # sorted like layers 3 and 5 (centroid x, then y), so that junction k
+    # designates the same rectangle from one run to the next
+    junction_rects = _sort_polygons(_as_polygon_list(geo[layer_junction]))
+    junctions = []
+    landing = metal      # where a bridge can have a foot
+    for k, rect in enumerate(junction_rects):
+        # zone active : ce qui depasse des electrodes, sinon le rectangle
+        active = rect.difference(electrodes)
+        if active.is_empty or active.area < 1e-6 * rect.area:
+            active = rect
+            if bridge_contact == "edge":     # a junction drawn on the metal
+                landing = landing.difference(rect)
+        active = unary_union(_as_polygon_list(active))
+        junctions.append(dict(index=k, geom=active, rect=rect, params=None))
+
     feet = []            # (indice_du_pont, geometrie du pied)
     for bi, b in enumerate(bridges):
-        parts = _as_polygon_list(b.intersection(metal))
+        parts = _as_polygon_list(b.intersection(landing))
         keep, drop = _select_feet(parts, bridge_feet)
         if drop and verbose:
             xy = ", ".join(f"({p.centroid.x:.1f}, {p.centroid.y:.1f})"
                            for p in drop)
             print(f"  bridge {bi}: {len(parts)} overlap regions, "
                   f"{len(drop)} flown over without contact at {xy}")
-        if len(keep) < 2 and verbose:
+        if len(keep) < 2 - (bridge_contact == "edge") and verbose:
             print(f"  warning: bridge {bi} has only {len(keep)} foot/feet")
         for f in keep:
             feet.append((bi, f))
 
-    # ---------------------------------------------------------- jonctions
-    # sorted like layers 3 and 5 (centroid x, then y), so that junction k
-    # designates the same rectangle from one run to the next
-    junction_rects = _sort_polygons(_as_polygon_list(geo[layer_junction]))
-    junctions = []
-    for k, rect in enumerate(junction_rects):
-        # zone active : ce qui depasse des electrodes, sinon le rectangle
-        active = rect.difference(electrodes)
-        if active.is_empty or active.area < 1e-6 * rect.area:
-            active = rect
-        active = unary_union(_as_polygon_list(active))
-        junctions.append(dict(index=k, geom=active, rect=rect, params=None))
+    # raised parts: what is left of a bridge once its feet lie on the film
+    raised = []          # (bridge index, polygon)
+    if bridge_contact == "edge":
+        # a strip that comes from the rounding or from the simplification of the
+        # contours; this width does not depend on the mesh
+        thin = max(0.01, 2.0 * (min_seg or 0.0))
+        for bi, b in enumerate(bridges):
+            fs = [f for j, f in feet if j == bi]
+            parts = _raised_parts(b, fs, thin) if fs else [b]
+            if not parts:
+                left = b.difference(unary_union(fs)).area
+                if left > 1e-2 * thin * b.length:
+                    print(f"  warning: the opening of the film under bridge {bi} "
+                          f"is narrower than {thin:g} um, the bridge is ignored")
+                elif verbose:
+                    print(f"  bridge {bi} lies on the film everywhere, it has no "
+                          "raised part")
+            elif len(fs) == 1 and verbose:
+                print(f"  bridge {bi} has only 1 foot: the current printed for "
+                      "its contact is the net one, 0 if it returns by the same "
+                      "foot")
+            raised += [(bi, p) for p in parts]
 
+    # ---------------------------------------------------------- jonctions
     # parametres : labels, fichier, defaut
     for jn in junctions:
         for (x, y, text) in labels:
@@ -1104,14 +1388,22 @@ def build_model(gds_path, *,
 
     if junctions:
         metal = unary_union([metal] + [jn['geom'] for jn in junctions])
+    if raised:
+        parts, (metal, *geoms) = _align_to_metal(
+            [p for _, p in raised], [metal] + [jn['geom'] for jn in junctions],
+            min(0.01 * seg_len, 0.05))
+        raised = [(bi, p) for (bi, _), p in zip(raised, parts)]
+        for jn, g in zip(junctions, geoms):
+            jn['geom'] = g
 
     extra = []
     for s_ in src_c:
         extra += _rings(s_)
     for g_ in gnd_c:
         extra += _rings(g_)
-    for _, f in feet:
-        extra += _rings(f)
+    if bridge_contact == "foot":
+        for _, f in feet:
+            extra += _rings(f)
     refine = []
     for jn in junctions:
         extra += _rings(jn['geom'])
@@ -1144,6 +1436,19 @@ def build_model(gds_path, *,
                          spacing=spacing, seg_max=seg_max)
     Lam_tri = np.full(len(Tm), Lam)
     cent = Vm[Tm].mean(axis=1)
+    if bridge_L_square is not None:
+        Lam_b = sheet_inductance_to_Lambda(bridge_L_square)
+    elif bridge_thickness is not None or bridge_lambda is not None:
+        bt = thickness if bridge_thickness is None else bridge_thickness
+        bl = lambda_L if bridge_lambda is None else bridge_lambda
+        Lam_b = effective_penetration_depth(bl, bt)
+    else:
+        Lam_b = Lam
+    if bridge_contact == "edge" and feet and Lam + Lam_b > 0:
+        # two layers in contact: their sheet inductances are in parallel, on the
+        # part of the triangle that the foot covers
+        cover = _covered_fraction(unary_union([f for _, f in feet]), Vm, Tm)
+        Lam_tri *= 1.0 - cover * Lam / (Lam + Lam_b)
     if verbose:
         h = np.sqrt(0.5 * np.abs(np.cross(Vm[Tm[:, 1]] - Vm[Tm[:, 0]],
                                           Vm[Tm[:, 2]] - Vm[Tm[:, 0]])))
@@ -1168,16 +1473,44 @@ def build_model(gds_path, *,
     sheets = [Sheet(Vm, Tm, z=0.0, Lambda=Lam_tri, name="metal")]
 
     # ponts
-    if bridge_L_square is not None:
-        Lam_b = sheet_inductance_to_Lambda(bridge_L_square)
-    elif bridge_thickness is not None or bridge_lambda is not None:
-        bt = thickness if bridge_thickness is None else bridge_thickness
-        bl = lambda_L if bridge_lambda is None else bridge_lambda
-        Lam_b = effective_penetration_depth(bl, bt)
-    else:
-        Lam_b = Lam
+    lines = []           # (bridge, sheet, film nodes, strap nodes, closed)
+    in_junction = np.zeros(len(Tm), dtype=bool)
+    for jn in junctions:
+        in_junction[jn['tri']] = True
+    if raised:
+        # edge of the electrodes: a junction can go on under the bridge
+        Te, ce = Tm[~in_junction], cent[~in_junction]
+        E = np.sort(np.vstack([Te[:, [0, 1]], Te[:, [1, 2]], Te[:, [2, 0]]]), axis=1)
+        E, first, count = np.unique(E, axis=0, return_index=True, return_counts=True)
+        E, first = E[count == 1], first[count == 1]
+        mid = 0.5 * (Vm[E[:, 0]] + Vm[E[:, 1]])
+        edges = E, mid + 0.05 * (ce[first % len(Te)] - mid)
+    for bi, p in raised:
+        found = [ln for j, f in feet if j == bi
+                 for ln in _lift_lines(p, f, Vm, edges)]
+        Vb, Tb, match = _mesh_raised_part(p, [(Vm[ln], cl) for ln, cl in found],
+                                          seg_len, spacing,
+                                          seg_far if roi_parts else seg_len)
+        if verbose:
+            print(f"  meshing bridge {bi}: raised part of {p.area:.4g} um2, "
+                  f"{len(found)} contact line(s), {len(Tb)} triangles")
+        n0 = 0
+        for ln, closed in found:
+            lines.append((bi, len(sheets), ln, match[n0:n0 + len(ln)], closed))
+            n0 += len(ln)
+        sheets.append(Sheet(Vb, Tb, z=bridge_height, Lambda=Lam_b,
+                            name=f"bridge{bi}"))
+    # sorted by bridge, then by x and y of the middle of the line
+    lines.sort(key=lambda ln: (ln[0], *np.round(Vm[ln[2]].mean(axis=0), 3)))
+    if raised:
+        for bi in range(len(bridges)):
+            if any(j == bi for j, _ in feet) and \
+                    any(j == bi for j, _ in raised) and \
+                    not any(ln[0] == bi for ln in lines):
+                print(f"  warning: no contact line found for bridge {bi}, "
+                      "it is not connected to the film")
     bridge_sheet_index = {}
-    for bi, b in enumerate(bridges):
+    for bi, b in enumerate(bridges if bridge_contact == "foot" else []):
         rings_b = [f for (j, f) in feet if j == bi]
         if verbose:
             print(f"  meshing bridge {bi} ({len(rings_b)} foot/feet) ...")
@@ -1209,7 +1542,21 @@ def build_model(gds_path, *,
     # contacts verticaux
     contacts = []
     pillar_centers = []
-    for bi, f in feet:
+    for bi, si, ln, match, closed in lines:
+        P = Vm[ln]
+        step = np.linalg.norm(np.roll(P, -1, axis=0) - P, axis=1)
+        if not closed:
+            step[-1] = 0.0
+        w = 0.5 * (step + np.roll(step, 1))
+        beyond = np.where(in_junction & np.isin(Tm, ln).any(axis=1))[0]
+        c = Contact(ln + off[0], match + off[si], f"bridge{bi}", weights=w,
+                    free=np.arange(1, len(ln) if closed else len(ln) - 1),
+                    beyond=beyond)
+        c.center = (w[:, None] * P).sum(axis=0) / w.sum()
+        c.bridge = bi
+        contacts.append(c)
+        pillar_centers.append(c.center)
+    for bi, f in feet if bridge_contact == "foot" else []:
         si = bridge_sheet_index[bi]
         na, nb = nodes_in(f, 0), nodes_in(f, si)
         if len(na) == 0 or len(nb) == 0:
@@ -1222,13 +1569,15 @@ def build_model(gds_path, *,
         pillar_centers.append(c.center)
 
     # piliers : parallelepipedes de base carree pillar_side, hauteur
-    # pillar_height, axe au centroide du pied
+    # pillar_height, axe au centre de la ligne de contact (ou du pied)
     if pillars and contacts:
         ph = bridge_height if pillar_height is None else float(pillar_height)
         if pillar_lambda is None:
             pillar_lambda = lambda_L if bridge_lambda is None else bridge_lambda
-        pillar_L = pillar_inductance_matrix(np.array(pillar_centers),
-                                            pillar_side, ph, pillar_lambda)
+        # two contact lines of one foot can be closer than the pillar side
+        pillar_L = pillar_inductance_matrix(
+            np.array(pillar_centers), pillar_side, ph, pillar_lambda,
+            min_dist=_GMD_SQUARE_SHELL * pillar_side if bridge_contact == "edge" else 0.0)
         if verbose:
             print(f"  pillars: {len(contacts)}, side {pillar_side:g} um, "
                   f"height {ph:g} um, self inductance = "

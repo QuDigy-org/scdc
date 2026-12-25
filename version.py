@@ -19,7 +19,7 @@ import platform
 import subprocess
 import sys
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 
 def source_fingerprint(folder=None):

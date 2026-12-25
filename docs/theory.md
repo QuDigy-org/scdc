@@ -116,12 +116,14 @@ $$
   $\nabla \cdot (\sigma \nabla V) = 0$.
 - The $\mathbf{F}_b$ are loop fields of the airbridges, one per independent cycle
   of the graph whose vertices are the connected pieces of metal and of bridges
-  and whose edges are the feet. A bridge that joins two points of the same plane
+  and whose edges are the contacts. A bridge that joins two points of the same plane
   adds a degree of freedom; a bridge that is the only path between two planes
   does not.
 - $g$ is a stream function, linear on each triangle (P1), constant along each
   boundary contour, with one free constant per hole and $g = 0$ on the outer
   contour of each connected piece. Its term has zero divergence by construction.
+  Along a contact line of a bridge, $g$ has more unknowns, shared by the film and the
+  bridge: see [Airbridges](#airbridges-feet-and-pillars).
 
 The energy is then a quadratic form in $(g, \alpha)$, and its minimum solves a
 linear system of size (number of degrees of freedom of $g$) + (number of loops).
@@ -220,19 +222,59 @@ static computation.
 
 ## Airbridges, feet and pillars
 
-A bridge is a sheet at the height $h$ whose feet are the overlaps with the metal.
-By default only the two overlaps furthest apart are feet, so that a bridge flies
-over what lies between them. All the mesh nodes of a foot are one single node of
-the current problem: the current crosses the area of a foot at no energy cost, as
-in a perfect short.
+The feet of a bridge are its overlaps with the metal. By default only the two
+overlaps furthest apart are feet, so that a bridge flies over what lies between
+them.
 
-As a consequence, $\mathbf{K}_\mathrm{seed}$ vanishes inside a foot (all its nodes
-are at one potential) and $\hat{\mathbf{z}} \times \nabla g$ adds no net current
-through a section of a line. Where a bridge is the only path, the current between
-the two edges of a foot is therefore absent, and so is its flux. A short drawn
-overlap (about 1 µm, inner edge of the foot unchanged) limits the error:
-[example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) compares it
-with the exact flux.
+### Contact along the edge of the film (default)
+
+A foot lies on the film (`--bridge-contact edge`):
+
+- under a foot the two layers are one conductor. The film of layer 1 carries the
+  current, with the two sheet inductances in parallel,
+  $\Lambda = \Lambda_1 \Lambda_b / (\Lambda_1 + \Lambda_b)$;
+- the part of the bridge that is not on a foot is a sheet at the height $h$;
+- the two sheets meet along the **contact line**, the edge of the film under the
+  bridge. The mesh of the raised part has the same nodes as the film on this line.
+
+The current that climbs at each point of the line is an unknown. Each interior
+node $n$ of a contact line adds one term to $\mathbf{K}$,
+
+$$
+\mathbf{K}_n = h_n \, \hat{\mathbf{z}} \times \nabla \left( \varphi_n^\mathrm{film} + \varphi_n^\mathrm{bridge} \right),
+$$
+
+with $\varphi_n$ the hat function of the node in each sheet and $h_n$ the unknown. The
+current that leaves the film through a segment of the line is the difference of
+$h$ between its two ends, and the same current enters the bridge through the same
+segment: the two sheets behave as one film folded along the line. In the auxiliary
+problem of $\mathbf{K}_\mathrm{seed}$ the two nodes of each point have one
+potential, point by point. The current climbs a height $h$ without a field of its
+own, except the lumped inductance of the pillars below.
+
+**Over a junction.** A junction that starts at the edge of a foot goes on under the
+bridge, so three sheets meet on the contact line: the film, the junction and the
+bridge. The hat function $\varphi_n^\mathrm{film}$ is then restricted to the film, without
+the triangles of the junction. The ordinary unknown of the node carries the current
+that enters the junction, and $h_n$ the current that climbs.
+
+A bridge at $h = 0$ is the same problem as a film without the opening. The tests
+compare the two on slots of several shapes: the energy agrees within 0.1 %. When the
+kinetic energy dominates, the solution can also be compared with a solve for the
+potential on the glued sheets, junctions included: the energy tends to the same value
+from above, with a difference of 0.1 to 0.5 % for segments of 1 µm on a film 20 µm wide.
+
+### A foot as one node
+
+With `--bridge-contact foot`, the only model until version 1.0.0, the whole bridge
+is a sheet at the height $h$, and all the mesh nodes of a foot (film and bridge)
+are one single node of the current problem: the current crosses the area of a foot
+at no energy cost, as in a perfect short. $\mathbf{K}_\mathrm{seed}$ vanishes inside
+a foot (all its nodes are at one potential) and $\hat{\mathbf{z}} \times \nabla g$ adds
+no net current through a section of a line. Where a bridge is the only path, the
+current between the two edges of a foot is therefore absent, and so is its flux.
+[Example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) compares the
+two models with the exact flux.
 
 ### Rectangle fit
 
@@ -295,8 +337,10 @@ $(a/h)^2$ and $(a/D)^2$. A low airbridge ($h = 3$ µm with $a = 30$ µm) is far
 outside this range: use `--no-pillars`.
 
 The current $I_k$ is the discrete divergence of $\mathbf{K}$ summed over the nodes
-of the foot, a linear function of $\mathbf{K}$, so that the term stays quadratic
-(of rank equal to the number of feet).
+of the contact, a linear function of $\mathbf{K}$, so that the term stays quadratic
+(of rank equal to the number of contacts). There is one pillar per contact line, at
+its middle. Two lines of one foot can be closer than the side $a$: $D$ is then
+replaced by the mean distance $0.5823\,a$ of the section, so that $M$ stays below $L$.
 
 ## Flux
 
@@ -338,9 +382,10 @@ pillars. The result does not depend on $\mathbf{r}_c$: for
 $\mathbf{K} = \hat{\mathbf{z}} \times \nabla g$,
 $\int (\hat{\mathbf{z}} \times \nabla g) \cdot \nabla\chi \, \mathrm{d}A = \sum_c g_c \oint \nabla\chi \cdot \mathrm{d}\boldsymbol{\ell} = 0$.
 For a bridge loop, the current of foot $k$ leaves the plane at the barycentre
-$\mathbf{p}_k$ of the foot nodes of the plane and enters the bridge at the
-barycentre $\mathbf{b}_k$ of those of the bridge. On a mesh they differ, so the
-loop is closed by the segment between them, which adds
+$\mathbf{p}_k$ of the contact nodes of the plane and enters the bridge at the
+barycentre $\mathbf{b}_k$ of those of the bridge. On a contact line they are the same
+point. For a foot that is one node they differ on a mesh, so the loop is closed by the
+segment between them, which adds
 
 $$
 \sum_k I_k \, \mathbf{A}_\mathrm{ext}\!\left( \tfrac{\mathbf{p}_k + \mathbf{b}_k}{2} \right) \cdot (\mathbf{b}_k - \mathbf{p}_k)
@@ -382,6 +427,17 @@ mesher needed).
 | Ring, reciprocity between the field response and the $n = 1$ state | exact |
 | Bridge loop with pillars in a field: fast against dense, gauge centre moved | $2 \times 10^{-3}$, $10^{-12}$ |
 
+`python -m pytest tests` checks the contact of the bridges (it needs `pytest`, gdstk,
+shapely and triangle):
+
+| Test | Limit of the test |
+|---|---|
+| Line through a bridge with feet of 5 and 22 µm, $M$ against the exact flux | 1.2 % |
+| Bridge at $h = 0$ against the film without the opening, four shapes: energy, $M$ | 0.1 %, 1 % |
+| Kinetic limit against a solve for the potential, bridge over a junction, seven shapes: energy | 0.6 % |
+| Two bridges in parallel, fast against dense, with and without pillars | 0.2 % |
+| Bridge loops in a field, gauge centre moved | $10^{-9}$ |
+
 ## Validity limits
 
 The model solves the two-dimensional London problem. These are the usual causes
@@ -397,10 +453,11 @@ of disagreement with an experiment.
    the kinetic inductance, 10 % to 30 %.
 3. **Real geometry.** An under- or over-etch of some tens of nanometres changes
    the edge current, and so the inductance, as soon as $\Lambda \ll W$.
-4. **Airbridges.** They are flat sheets joined by straight pillars with a lumped
-   inductance. The curvature of the bridge, the contact resistance and the
-   current distribution over the foot are neglected. With large feet the last
-   point can change a mutual inductance by tens of percent
+4. **Airbridges.** They are flat sheets at one height, joined to the film along the
+   edge of the film. The curvature of the bridge, the slope of its ends and the
+   contact resistance are neglected. With `--bridge-contact foot` the current
+   distribution over the foot is lost too, and a mutual inductance can be wrong by
+   tens of percent
    ([example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet)).
 5. **Injection contacts.** The current profile inside the pads of layers 3 and 4
    comes from the resistive seed and is not relaxed. This changes the crowding in

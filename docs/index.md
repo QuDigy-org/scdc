@@ -43,7 +43,7 @@ With `--out result`:
 | How large is the crosstalk between several lines and loops? | The off-diagonal terms of $M$ | Several polygons on layers 3 and 5 |
 | What is the inductance of the current path? | $L = 2E/I^2$ for each injection point | Report, `res["L_eff"]` |
 | Where does the return current flow, where does it crowd? | Current maps, value of the current density at a point | `result_current_*.png`, `viewer.py` |
-| How much current goes through each airbridge? | Current of each bridge foot | Layer 2, report section on pillar currents |
+| How much current goes through each airbridge? | Current of each bridge contact | Layer 2, report section on pillar currents |
 | What is the flux concentration of a loop in a uniform field? | $\Phi / (A B_\mathrm{ext})$ for each surface | `--Bext` |
 | What current goes through a junction? | $I_J$, $I_J / I_c$, phase | Layer 6, `--EJ`, `--Ic`, `--LJ`; read the [warning on `--nonlinear`](user_guide.md#6-junctions) for a static bias |
 | Is the result converged with the mesh? | $M$ for several mesh sizes and an extrapolation | `converge.py` |
