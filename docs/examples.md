@@ -1,8 +1,9 @@
 # Examples
 
-Eight small cases. Each one is a single script that draws a GDS, solves it, compares a
+Nine small cases. Each one is a single script that draws a GDS, solves it, compares a
 number with a known answer and saves one figure. Read them in order: the first three show
-what the program computes, the next five show what you can use it for.
+what the program computes, the next five show what you can use it for, and the last one
+shows a drawing that gives a wrong result and how to draw it.
 
 | # | Question | Script | Main number |
 |---|---|---|---|
@@ -14,6 +15,7 @@ what the program computes, the next five show what you can use it for.
 | 6 | Which share of the current takes an airbridge? | [ex6_airbridge.py](examples/ex6_airbridge.py) | share of $I$ |
 | 7 | What does a current line do to a SQUID? | [ex7_squid.py](examples/ex7_squid.py) | $I_J/I_c$, phase |
 | 8 | What does a uniform field do? | [ex8_field.py](examples/ex8_field.py) | flux concentration |
+| 9 | Is $M$ right through a bridge with large feet? | [ex9_bridge_feet.py](examples/ex9_bridge_feet.py) | $M$ against the overlap |
 
 ## Before you start
 
@@ -291,11 +293,17 @@ formula for the share when the slot is partial.
 | share of the bridge | 35 % | 41 % | 47 % | 55 % | 67 % | 100 % (expected 100 %) |
 | film + bridge (expected 1) | 0.9998 | 0.9998 | 1.0001 | 1.0000 | 1.0000 | 1.0000 |
 
-**Three traps.**
+**Four traps.**
 
 - A foot is one single node of the model: the current crosses the whole area of the foot at no
   energy cost, as in a perfect short. The sum above therefore holds between the feet, not on a
-  section through a foot. Draw the foot with its real contact area.
+  section through a foot. Do not draw a large foot with its full contact area: draw a short
+  overlap ([section 9](#9-a-line-through-an-airbridge-with-large-feet)).
+- The share depends on that overlap. At $s = 12$ µm it is 47 % with the 6 µm feet of the table,
+  **38 % with feet of 1 µm** and 36 % with 0.5 µm (bridge drawn shorter, same slot). No closed
+  formula gives the right value, so read the shares of the partial slots as uncertain by about
+  10 points (tested at $s = 12$ µm only). The mesh counts for less: with segments of 0.25 µm in
+  place of 0.5 µm, 47 % becomes 45 %.
 - The pillar formula of the package needs a height much larger than the side of the pillar.
   With the default side of 30 µm and a height of 3 µm the share at $s = 12$ µm is **28 %
   instead of 47 %**. Use `pillars=False` for a low bridge.
@@ -429,12 +437,71 @@ compute the fluxoid at the junctions, or feed a current there and take $m/I$.
 
 ---
 
+## 9. A line through an airbridge with large feet
+
+**Question.** A line crosses a cut through an airbridge whose feet rest on 22 µm of the film.
+Is the mutual inductance right?
+
+**Setup.** Line 1 µm wide from $x = 0$ to 200 µm, cut between $x = 112$ and 128 µm. Bridge
+2 µm wide, 3 µm above the film. Rectangle $40 \times 30$ µm (layer 5), from $x = 80$ to 120
+µm, 10 µm from the axis of the line. The overlap of each foot goes from 22 µm down to 1 µm by
+drawing a shorter bridge: the line and the inner edges of the feet do not move.
+`pillars=False`, mesh segments of 0.25 µm.
+
+```bash
+python docs/examples/ex9_bridge_feet.py    # about 11 s
+```
+
+![Mutual inductance of a line through an airbridge against the overlap of its feet](images/ex9_bridge_feet.png)
+
+**Known answer.** A straight segment of the line, from $x_0$ to $x_1$ at $y = 0$ and height
+$z$, has the vector potential
+
+$$A_x = \frac{\mu_0 I}{4\pi} \left[ \operatorname{asinh} \frac{x_1 - x}{\rho}
+- \operatorname{asinh} \frac{x_0 - x}{\rho} \right], \qquad \rho = \sqrt{y^2 + z^2},$$
+
+and the flux is $\oint \mathbf{A} \cdot d\mathbf{l}$ around the rectangle. The vertical pieces
+give no flux through a horizontal rectangle. The line is taken as a filament between the
+centres of the two pads ($x = 1$ and 199 µm). Three paths are computed:
+
+- **drawing**: the current is in the strap over its whole drawn length, at $z = 3$ µm;
+- **device**: a real foot rests on the film and the two are one conductor, so the current
+  climbs where the strap leaves the film ($x = 112$ and 128 µm). This is the reference for the
+  real bridge with 22 µm feet: **10.73 pH**, whatever the length of the feet;
+- **no current over the feet**: the film up to the outer edge of the foot, then the strap
+  between the inner edges, and nothing in between.
+
+**Result.**
+
+| overlap of each foot | exact, drawing | exact, no current over the feet | SCDC | SCDC against drawing | SCDC against device |
+|---|---|---|---|---|---|
+| 22 µm | 10.560 pH | 5.788 pH | 5.802 pH | -45 % | -46 % |
+| 10 µm | 10.650 pH | 8.370 pH | 8.386 pH | -21 % | -22 % |
+| 5 µm | 10.689 pH | 9.536 pH | 9.552 pH | -11 % | -11 % |
+| 2 µm | 10.713 pH | 10.249 pH | 10.265 pH | -4.2 % | -4.3 % |
+| 1 µm | 10.720 pH | 10.488 pH | 10.504 pH | -2.0 % | -2.1 % |
+
+SCDC agrees with "no current over the feet" within 0.25 %. The computed current through a
+section of the line is 1 mA on the film and in the strap, and zero under the feet. This
+follows from the model: a foot is one single node, so no current needs to cross it. With mesh
+segments of 0.5 µm, the values at 22 and 1 µm change by less than 0.1 %.
+
+**What to remember.** Where a bridge is the only path, SCDC does not carry the current across
+its feet, and the flux of those pieces of line is missing from $M$. Draw each foot with a
+**short overlap, about 1 µm**, and keep its inner edge where the real one is: here $M$ is then
+2 % low, against 46 % with the full 22 µm. The overlap must still be several mesh segments
+long. Tested on one geometry: one bridge, a narrow line, no second path in parallel. The share
+of a current between a bridge and a film beside it keeps changing below 1 µm (section 6).
+
+---
+
 ## Traps met in these examples
 
 | trap | consequence | what to do |
 |---|---|---|
 | default pillars with a low bridge | wrong current share (28 % for 47 %) | `pillars=False`, `--no-pillars` |
 | slot narrower than the bridge | one foot, which shorts the film below it: result not physical | the two feet must be separate regions |
+| large bridge foot drawn with its full area | no current under the foot, $M$ too low (-46 % with 22 µm feet) | overlap of about 1 µm, inner edge unchanged (example 9) |
 | junction gap shorter than about three mesh segments | error "a single contact region" | longer gap or smaller `--seg` |
 | `nonlinear` used for a static bias | $I_J$ too low by 9 to 13 % | $L_J = L_{J0} \arcsin(x)/x$ (example 7) |
 | `fluxoid={hole: 1}` | clockwise current, flux along $-z$ | use $-1$ for $+z$ |

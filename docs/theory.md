@@ -226,6 +226,14 @@ over what lies between them. All the mesh nodes of a foot are one single node of
 the current problem: the current crosses the area of a foot at no energy cost, as
 in a perfect short.
 
+As a consequence, $\mathbf{K}_\mathrm{seed}$ vanishes inside a foot (all its nodes
+are at one potential) and $\hat{\mathbf{z}} \times \nabla g$ adds no net current
+through a section of a line. Where a bridge is the only path, the current between
+the two edges of a foot is therefore absent, and so is its flux. A short drawn
+overlap (about 1 µm, inner edge of the foot unchanged) limits the error:
+[example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) compares it
+with the exact flux.
+
 ### Rectangle fit
 
 Each bridge polygon $P$ is replaced by default by the rectangle $R$ of smallest
@@ -391,7 +399,9 @@ of disagreement with an experiment.
    the edge current, and so the inductance, as soon as $\Lambda \ll W$.
 4. **Airbridges.** They are flat sheets joined by straight pillars with a lumped
    inductance. The curvature of the bridge, the contact resistance and the
-   current distribution over the foot are neglected.
+   current distribution over the foot are neglected. With large feet the last
+   point can change a mutual inductance by tens of percent
+   ([example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet)).
 5. **Injection contacts.** The current profile inside the pads of layers 3 and 4
    comes from the resistive seed and is not relaxed. This changes the crowding in
    the pad, and very little the far field (see Khapaev and Kupriyanov).
