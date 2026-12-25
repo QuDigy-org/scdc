@@ -1,5 +1,7 @@
-"""
-solver.py -- Assemblage du probleme physique complet et resolution.
+"""Assembly of the complete physical problem and its dense resolution.
+
+Lengths are in um, currents in A, fluxes in Wb, inductances in H and energies
+in J. The iterative (FFT) solver is in fast.py.
 """
 
 from __future__ import annotations
@@ -18,26 +20,44 @@ except ImportError:                      # fichiers a plat, sans package
 
 
 class Contact:
-    """Contact vertical parfait entre deux feuilles (pied d'airbridge, via).
+    """Perfect vertical contact between two sheets (airbridge foot, via).
 
-    nodes_a : indices globaux des noeuds de la feuille inferieure
-    nodes_b : indices globaux des noeuds de la feuille superieure
+    Attributes:
+        nodes_a: Global node indices of the lower sheet.
+        nodes_b: Global node indices of the upper sheet.
+        name: Identifier.
     """
 
     def __init__(self, nodes_a, nodes_b, name=""):
+        """Store the two node sets of the contact.
+
+        Args:
+            nodes_a: Global node indices of the lower sheet.
+            nodes_b: Global node indices of the upper sheet.
+            name: Identifier.
+        """
         self.nodes_a = np.asarray(nodes_a, dtype=int)
         self.nodes_b = np.asarray(nodes_b, dtype=int)
         self.name = name
 
 
 class Terminal:
-    """Terminal d'injection ou d'extraction de courant.
+    """Terminal where current is injected into, or extracted from, the film.
 
-    nodes   : indices globaux couverts par le plot de contact
-    current : courant algebrique injecte dans le film (A)
+    Attributes:
+        nodes: Global node indices covered by the contact pad.
+        current: Algebraic current injected into the film, in A.
+        name: Identifier.
     """
 
     def __init__(self, nodes, current, name=""):
+        """Store the nodes and the current of the terminal.
+
+        Args:
+            nodes: Global node indices covered by the contact pad.
+            current: Current injected into the film, in A (negative if extracted).
+            name: Identifier.
+        """
         self.nodes = np.asarray(nodes, dtype=int)
         self.current = float(current)
         self.name = name
@@ -45,13 +65,19 @@ class Terminal:
 
 # ----------------------------------------------------------------------
 def dc_clusters(asm: Assembly, contacts=()):
-    """Label of the galvanic (DC) cluster of every node, shape (n_nodes,).
+    """Label the galvanic (DC) cluster of every node.
 
     Two nodes belong to the same cluster when a path joins them through the
-    triangles of any sheet or through a vertical contact (bridge foot). The
-    nodes of a contact are merged exactly as in resistive_field, so that
-    the clusters coincide with the connected components on which the loads
-    must balance.
+    triangles of any sheet or through a vertical contact (bridge foot). For
+    contacts that share no node this is the same merging as in resistive_field, so
+    the clusters are the connected pieces on which the loads must balance.
+
+    Args:
+        asm: Assembly.
+        contacts: Sequence of Contact.
+
+    Returns:
+        (n_nodes,) array of cluster labels.
     """
     from scipy.sparse.csgraph import connected_components
     ncomp, lab = asm.components()
@@ -72,23 +98,39 @@ def dc_clusters(asm: Assembly, contacts=()):
 def build_terminal_sets(asm: Assembly, source_nodes, ground_nodes, current,
                         conductances=None, contacts=(), source_names=None,
                         verbose=True):
-    """One terminal set per injection polygon, the ground returns being
-    restricted to the pads connected in DC to that polygon.
+    """Build one terminal set per injection polygon, with its own ground returns.
 
-    In the DC regime the film is equipotential on each galvanic cluster. The
-    pads k of the cluster C that contains source j are all at the potential
-    V_C, hence I_k = G_k V_C and
+    The returns are restricted to the pads connected in DC to the polygon. In the
+    DC regime the film is equipotential on each galvanic cluster. The pads k of the
+    cluster C that contains source j are all at the potential V_C, hence
+    I_k = G_k V_C and
 
         I_k = I G_k / sum_{l in C} G_l    for k in C,
         I_k = 0                           otherwise.
 
-    A pad lying on a cluster without injection carries no net DC current.
-    If a pad overlaps several clusters, only its part on the cluster of the
-    source is used.
+    A pad lying on a cluster without injection carries no net DC current. If a pad
+    overlaps several clusters, only its part on the cluster of the source is used.
 
-    source_nodes, ground_nodes : lists of arrays of global node indices.
-    conductances : 1/R_k of the pads, default all equal.
-    Returns (terminal_sets, shares), shares of shape (n_sources, n_ground).
+    Args:
+        asm: Assembly.
+        source_nodes: One array of global node indices per injection polygon.
+        ground_nodes: One array of global node indices per ground pad.
+        current: Injected current I, in A.
+        conductances: 1/R_k of the pads (only their ratios matter). Default: all
+            equal.
+        contacts: Sequence of Contact.
+        source_names: Names of the sources, default S0, S1, ...
+        verbose: Print warnings about split or unconnected pads.
+
+    Returns:
+        Tuple (terminal_sets, shares): terminal_sets[j] is a list of Terminal (the
+        source first, then its returns) and shares an (n_sources, n_ground) array of
+        the fraction of I returned by each pad.
+
+    Raises:
+        ValueError: If the number of conductances is wrong, if a source overlaps
+            several disconnected pieces of metal, or if no ground pad is connected
+            to a source.
     """
     ng = len(ground_nodes)
     G = np.ones(ng) if conductances is None else \
@@ -137,16 +179,22 @@ def build_terminal_sets(asm: Assembly, source_nodes, ground_nodes, current,
 
 # ----------------------------------------------------------------------
 def contact_current_operator(asm: Assembly, contacts):
-    """Matrices creuses (Dx, Dy), de taille (n_contacts, n_tri), telles que
-    le courant montant dans le pilier k vaille
+    """Build the operator giving the upward current of each contact from K.
 
-        I_k = Dx[k] . K_x + Dy[k] . K_y = Somme_{i in nodes_a} Int grad(phi_i).K dA
+        I_k = Dx[k] . K_x + Dy[k] . K_y = Sum_{i in nodes_a} Int grad(phi_i).K dA
 
-    c'est-a-dire la divergence faible de K sur la feuille inferieure, sommee
-    sur les noeuds du pied. Le champ z x grad(g) etant a divergence nulle et
-    tangent aux bords, cette fonctionnelle ne depend que du seed et des
-    champs de boucle, et vaut exactement +-1 sur le champ de boucle d'un
-    cycle passant par le contact.
+    This is the weak divergence of K on the lower sheet, summed over the nodes of
+    the foot. The field z x grad(g) being divergence free and tangent to the edges,
+    this functional depends only on the seed and on the loop fields, and is exactly
+    +-1 on the loop field of a cycle through the contact. A terminal that covers
+    nodes of nodes_a adds its injected current to the value.
+
+    Args:
+        asm: Assembly.
+        contacts: Sequence of Contact.
+
+    Returns:
+        Tuple (Dx, Dy) of sparse matrices (n_contacts, n_tri), in um.
     """
     rows, cols, vx, vy = [], [], [], []
     for k, c in enumerate(contacts):
@@ -169,13 +217,34 @@ def contact_current_operator(asm: Assembly, contacts):
 
 
 def contact_currents(asm: Assembly, K, contacts):
-    """Courant montant (A) dans chaque pilier pour une distribution K."""
+    """Compute the upward current of each pillar for a current distribution.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        contacts: Sequence of Contact.
+
+    Returns:
+        (n_contacts,) currents, in A.
+    """
     Dx, Dy = contact_current_operator(asm, contacts)
     return Dx @ K[:, 0] + Dy @ K[:, 1]
 
 
 def _pillar_block(pillar_L, contacts):
-    """Matrice L des piliers validee, ou None si terme absent."""
+    """Validate the pillar inductance matrix.
+
+    Args:
+        pillar_L: (n_contacts, n_contacts) matrix in H, or None.
+        contacts: Sequence of Contact.
+
+    Returns:
+        The matrix as an array, or None when the pillar term is absent (no matrix,
+        no contact or all zeros).
+
+    Raises:
+        ValueError: If the shape is wrong.
+    """
     if pillar_L is None or len(contacts) == 0:
         return None
     L = np.asarray(pillar_L, dtype=float)
@@ -188,7 +257,21 @@ def _pillar_block(pillar_L, contacts):
 
 # ----------------------------------------------------------------------
 def _node_loads(asm: Assembly, nodes, total, profile="uniform"):
-    """Repartit un courant total sur un ensemble de noeuds."""
+    """Distribute a total current over a set of nodes.
+
+    Args:
+        asm: Assembly.
+        nodes: Global node indices.
+        total: Total current, in A.
+        profile: "uniform" weights each node by its area (uniform current density);
+            any other value gives the same current to each node.
+
+    Returns:
+        (n_nodes,) nodal loads, in A.
+
+    Raises:
+        ValueError: If the node set is empty.
+    """
     f = np.zeros(asm.n_nodes)
     if len(nodes) == 0:
         raise ValueError("empty terminal, no mesh node inside the contact region")
@@ -201,14 +284,27 @@ def _node_loads(asm: Assembly, nodes, total, profile="uniform"):
 
 
 def _fundamental_cycles(n_patch, edges):
-    """Cycles fondamentaux d'un multigraphe.
+    """Find the fundamental cycles of a multigraph.
 
-    edges : liste de (u, v). Retourne une liste de cycles, chaque cycle
-    etant une liste de (indice_arete, signe).
+    Args:
+        n_patch: Number of vertices.
+        edges: List of (u, v).
+
+    Returns:
+        List of cycles, each a list of (edge index, sign), the sign being +1 when
+        the edge is followed from u to v.
     """
     parent = list(range(n_patch))
 
     def find(a):
+        """Root of vertex a in the union-find forest, with path halving.
+
+        Args:
+            a: Vertex index.
+
+        Returns:
+            Index of the root.
+        """
         while parent[a] != a:
             parent[a] = parent[parent[a]]
             a = parent[a]
@@ -231,7 +327,15 @@ def _fundamental_cycles(n_patch, edges):
         adj[v].append((u, k, -1))
 
     def path(u, v):
-        """Chemin u -> v dans l'arbre, liste de (arete, signe)."""
+        """Find the path from u to v in the spanning forest.
+
+        Args:
+            u: Start vertex.
+            v: End vertex.
+
+        Returns:
+            List of (edge index, sign), or None if u and v are not connected.
+        """
         prev = {u: None}
         stack = [u]
         while stack:
@@ -263,35 +367,84 @@ def _fundamental_cycles(n_patch, edges):
 
 # ----------------------------------------------------------------------
 class Solution:
+    """Result of a solve.
+
+    Attributes:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        energy: Energy in J. From solve_currents_fast it is the self energy
+            (kinetic + magnetic + pillars). From solve_currents it lacks the
+            constant term of the seed field; use total_energy instead.
+        info: Dictionary of solver data (node_dof, loops, hole_dofs, g, alpha,
+            kseed, cycles, fluxoids, and, when relevant, contact_currents and
+            drive_energy).
+    """
     def __init__(self, asm, K, energy, info):
+        """Store the result of a solve.
+
+        Args:
+            asm: Assembly.
+            K: (n_tri, 2) sheet current, in A/um.
+            energy: Energy, in J.
+            info: Dictionary of solver data.
+        """
         self.asm = asm
         self.K = K
         self.energy = energy
         self.info = info
 
     def sheet_current_magnitude(self):
+        """Magnitude of the sheet current on each triangle.
+
+        Returns:
+            (n_tri,) values of the norm of K, in A/um.
+        """
         return np.linalg.norm(self.K, axis=1)
 
     def current_density(self, thickness):
-        """J = K / d  en A/um^2 (valeur moyennee sur l'epaisseur)."""
+        """Compute the current density averaged over the thickness, J = K / d.
+
+        Args:
+            thickness: Film thickness d, in um.
+
+        Returns:
+            (n_tri, 2) current density, in A/um^2.
+        """
         return self.K / thickness
 
 
 def solve_currents(asm: Assembly, terminals, contacts=(), fluxoid=None,
                    terminal_profile="uniform", chunk=192, pillar_L=None,
                    drive=None, verbose=True):
-    """Minimise l'energie sous contraintes et retourne la solution.
+    """Minimise the energy under the constraints, with a dense direct solve.
 
-    fluxoid : dict {indice_de_trou: n} imposant Int (mu0*Lambda*K + A).dl
-              = n*Phi0. Par defaut n = 0 partout (refroidissement en
-              champ nul, pas de flux piege).
-    pillar_L : matrice (n_contacts, n_contacts) des inductances propres et
-              mutuelles des piliers verticaux. Ajoute (1/2) I^T L I a
-              l'energie, I_k etant le courant dans le contact k.
-    drive : (n_tri, 2) linear term a_T of the energy, G = E + Sum_T a_T.K_T,
-              see core.external_field_drive (uniform applied field). The
-              returned energy is then the self energy E, the work term
-              Sum a.K being stored in info['drive_energy'].
+    Memory grows as the square of the number of unknowns: small meshes only.
+
+    Args:
+        asm: Assembly.
+        terminals: List of Terminal whose currents sum to zero. May be empty.
+        contacts: Sequence of Contact.
+        fluxoid: Dictionary {contour index of a hole: n} imposing
+            Int (mu0*Lambda*K + A).dl = n*Phi0. Default n = 0 everywhere (zero-field
+            cooldown, no trapped flux). The contour of a hole runs clockwise: n = +1
+            gives a flux along -z.
+        terminal_profile: Current profile of the terminals, see _node_loads.
+        chunk: Number of kernel rows computed at once.
+        pillar_L: (n_contacts, n_contacts) self and mutual inductances of the
+            vertical pillars, in H. Adds (1/2) I^T L I to the energy, I_k being the
+            current in contact k.
+        drive: (n_tri, 2) linear term a_T of the energy, G = E + Sum_T a_T.K_T, in
+            Wb.um, see core.external_field_drive (uniform applied field). The work
+            term Sum a.K is stored in info['drive_energy'].
+        verbose: Print the problem size and the progress.
+
+    Returns:
+        Solution. Its energy attribute omits the constant energy of the seed field,
+        so it is not the total energy: call total_energy on Solution.K.
+
+    Raises:
+        ValueError: If the terminal currents do not sum to zero, if pillar_L has a
+            wrong shape, or from resistive_field.
     """
     # ------------------------------------------------- champ d'amorcage
     loads = np.zeros(asm.n_nodes)
@@ -379,7 +532,21 @@ def solve_currents(asm: Assembly, terminals, contacts=(), fluxoid=None,
 
 # ----------------------------------------------------------------------
 def total_energy(asm: Assembly, K, chunk=192, contacts=(), pillar_L=None):
-    """Energie totale exacte E = E_cin + E_mag + E_piliers (J)."""
+    """Compute the exact total energy E = E_kin + E_mag + E_pillars.
+
+    The magnetic term is evaluated with the dense kernel, so the time grows as
+    n_tri^2.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        chunk: Number of kernel rows computed at once.
+        contacts: Sequence of Contact.
+        pillar_L: Pillar inductance matrix, in H, or None.
+
+    Returns:
+        Energy, in J.
+    """
     try:
         from .core import _pair_kernel
     except ImportError:
@@ -401,7 +568,20 @@ def total_energy(asm: Assembly, K, chunk=192, contacts=(), pillar_L=None):
 
 
 def mutual_inductances(asm: Assembly, K, rings, current, z=0.0, seg=None):
-    """M = Phi / I pour une liste de contours (N,2), en H."""
+    """Compute M = Phi / I for a list of contours.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        rings: List of (N, 2) polygons, in um, counter-clockwise for a flux along
+            +z. Holes are not handled.
+        current: Injected current I, in A (not zero).
+        z: Altitude of the contours, in um.
+        seg: Integration segment length, in um.
+
+    Returns:
+        Array of mutual inductances, in H.
+    """
     out = []
     for r in rings:
         phi = flux_through_polygon(asm, K, r, z=z, seg=seg)
@@ -411,8 +591,19 @@ def mutual_inductances(asm: Assembly, K, rings, current, z=0.0, seg=None):
 
 # ----------------------------------------------------------------------
 def junction_currents(asm, K, junctions):
-    """Courant traversant chaque jonction, I_J = Int_J K.grad(V) dA,
-    V etant le potentiel de Laplace unitaire entre les deux contacts."""
+    """Compute the current through each junction, I_J = Int_J K.grad(V) dA.
+
+    V is the Laplace potential of unit difference between the two contacts.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        junctions: List of dictionaries with 'tri' (triangle indices of the patch)
+            and 'gradV' ((n, 2) gradient on these triangles, 1/um).
+
+    Returns:
+        (n_junctions,) currents, in A.
+    """
     out = []
     for jn in junctions:
         t = jn['tri']

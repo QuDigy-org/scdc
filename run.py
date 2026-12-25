@@ -1,23 +1,21 @@
-"""
-run.py -- Interface de haut niveau, boucle sur les sources et rapport.
+"""High-level interface: command line, loop over the sources and report.
 
-Le layer 3 peut contenir plusieurs polygones d'injection. Le calcul est
-mene pour chacun comme s'il etait seul (courant I injecte dans le polygone
-j, retour par les polygones du layer 4). Le resultat principal est la
-matrice des inductances mutuelles
+Layer 3 may hold several injection polygons. The computation is done for
+each as if it were alone (current I injected in polygon j, returned through
+the layer-4 polygons). The main result is the mutual-inductance matrix
 
-    M[i, j] = Phi_i / I_j      (henry)
+    M[i, j] = Phi_i / I_j      (H)
 
-reliant le flux a travers la surface i du layer 5 au courant injecte dans
-le polygone j du layer 3. Le rapport Markdown donne M en pH et, si M est
-carree, les valeurs propres de M^-1 en mA/Phi0 avec Phi0 = h/2e.
+relating the flux through layer-5 surface i to the current injected in
+layer-3 polygon j. The Markdown report gives M in pH and, if M is square,
+the eigenvalues of M^-1 in mA/Phi0 with Phi0 = h/2e.
 
 With --Bext a uniform field B_ext along +z (perpendicular to the plane of
 the GDS) is applied, without injected current, and the flux concentration
 Phi_i / (A_i B_ext) of each layer-5 surface of net area A_i is reported.
 The report starts with the program version and the command line.
 
-Tous les fichiers produits et messages sont en anglais.
+All produced files and messages are in English.
 """
 
 from __future__ import annotations
@@ -45,6 +43,15 @@ except ImportError:
 
 # ----------------------------------------------------------------------
 def _orient(ring, ccw=True):
+    """Return a contour with the requested orientation.
+
+    Args:
+        ring: (N, 2) contour (um), not closed.
+        ccw: True for counter-clockwise, False for clockwise.
+
+    Returns:
+        (N, 2) float array, reversed if needed.
+    """
     r = np.asarray(ring, dtype=float)
     a = 0.5 * np.sum(r[:, 0] * np.roll(r[:, 1], -1)
                      - np.roll(r[:, 0], -1) * r[:, 1])
@@ -54,8 +61,22 @@ def _orient(ring, ccw=True):
 
 
 def surface_fluxes(asm, K, rings, z=0.0, seg=None):
-    """Flux through each layer-5 surface (normal +z, exterior contour
-    counter-clockwise, interior contours clockwise)."""
+    """Return the flux through each layer-5 surface.
+
+    The normal is +z. The exterior contour is traversed counter-clockwise and
+    the interior contours clockwise, so that the holes are removed.
+
+    Args:
+        asm: core.Assembly of the problem.
+        K: (n_tri, 2) sheet current density (A/um).
+        rings: List of dictionaries with the keys exterior and interiors (um).
+        z: Altitude of the surfaces (um).
+        seg: Integration step along the contours (um), passed to
+            core.flux_through_polygon.
+
+    Returns:
+        Array of fluxes (Wb), one per surface.
+    """
     out = []
     for r in rings:
         phi = flux_through_polygon(asm, K, _orient(r['exterior'], True),
@@ -67,9 +88,18 @@ def surface_fluxes(asm, K, rings, z=0.0, seg=None):
 
 
 def ring_area(r):
-    """Net area (um^2) of a layer-5 surface, exterior minus holes, from the
-    same contours as those used for the flux."""
+    """Return the net area of a layer-5 surface, exterior minus holes.
+
+    The same contours as for the flux are used.
+
+    Args:
+        r: Dictionary with the keys exterior and interiors (um).
+
+    Returns:
+        Area in um^2.
+    """
     def a(p):
+        """Return the area (um^2) of one closed contour (N, 2) in um."""
         p = np.asarray(p, dtype=float)
         return abs(0.5 * np.sum(p[:, 0] * np.roll(p[:, 1], -1)
                                 - np.roll(p[:, 0], -1) * p[:, 1]))
@@ -77,7 +107,15 @@ def ring_area(r):
 
 
 def _safe_name(name):
-    """File-system friendly version of a GDS label."""
+    """Return a file-system friendly version of a GDS label.
+
+    Args:
+        name: Label text.
+
+    Returns:
+        The name with other characters than letters, digits, "_", "." and "-"
+        replaced by "_", or "unnamed" if nothing is left.
+    """
     s = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("_")
     return s or "unnamed"
 
@@ -85,14 +123,23 @@ def _safe_name(name):
 # ----------------------------------------------------------------------
 def mesh_report(model, png=None, near_cells=4, cell=50.0, top=12,
                 grid=None, near_hmax=None):
-    """Size statistics of the layer-1 mesh and location of clusters of
-    small triangles, which drive the number of near pairs.
+    """Print size statistics of the layer-1 mesh and locate small triangles.
 
-    grid and near_hmax must be those of the run for the estimate of the
-    near pairs to be the count that FastKernel will find. The radius is the
-    one of FastKernel, R_i = near_cells * max(h_grid, min(h_i, near_hmax)),
-    h_grid being --grid, or the median triangle size over all sheets when
-    --grid is absent."""
+    Clusters of small triangles drive the number of near pairs and so the
+    memory. grid and near_hmax must be those of the run for the estimate to be
+    the count that FastKernel finds. The radius is that of FastKernel,
+    R_i = near_cells * max(h_grid, min(h_i, near_hmax)), h_grid being grid, or
+    the median triangle size over all sheets.
+
+    Args:
+        model: Dictionary returned by geometry.build_model.
+        png: Path of the map of log10(h) to write, None for no figure.
+        near_cells: Precorrection radius in grid cells.
+        cell: Side (um) of the cells in which the pairs are counted.
+        top: Number of cells listed.
+        grid: pFFT grid spacing (um), None for the median triangle size.
+        near_hmax: Cap (um) on the triangle size in the radius, None for none.
+    """
     asm = model['assembly']
     s0 = asm.sheets[0]
     n0 = len(s0.triangles)
@@ -166,7 +213,16 @@ def mesh_report(model, png=None, near_cells=4, cell=50.0, top=12,
 
 
 def nodal_current(asm, K, sheet_index=0):
-    """Area-weighted average of the triangle currents at the nodes."""
+    """Return the area-weighted average of the triangle currents at the nodes.
+
+    Args:
+        asm: core.Assembly.
+        K: (n_tri, 2) sheet current density (A/um).
+        sheet_index: Sheet whose nodes are wanted.
+
+    Returns:
+        (n_nodes_of_sheet, 2) array (A/um).
+    """
     s = asm.sheets[sheet_index]
     n0 = asm.node_offset[sheet_index]
     t0 = asm.tri_offset[sheet_index]
@@ -184,9 +240,26 @@ def nodal_current(asm, K, sheet_index=0):
 # ----------------------------------------------------------------------
 def make_view(model, Ks, names, thickness=None, title=None, log_color=False,
               show=False, captions=None, groups=None):
-    """CurrentView of the layer-1 sheet holding one current map per source,
-    and optionally the map of the response to the applied field.
-    Ks : (n_maps, n_tri, 2)."""
+    """Build the CurrentView of the layer-1 sheet.
+
+    The view holds one current map per source and optionally the map of the
+    response to the applied field.
+
+    Args:
+        model: Dictionary returned by geometry.build_model.
+        Ks: (n_maps, n_tri, 2) sheet current densities (A/um).
+        names: One label per map.
+        thickness: Film thickness (um), used to print J = K/d; None or 0 to
+            omit it.
+        title: Common title prefix.
+        log_color: Logarithmic colour scale.
+        show: If False, the Agg backend of matplotlib is selected.
+        captions: One title per map, None for the default.
+        groups: One integer per map; maps of a group share the colour scale.
+
+    Returns:
+        viewer.CurrentView.
+    """
     try:
         from .viewer import CurrentView
     except ImportError:
@@ -208,9 +281,26 @@ def make_view(model, Ks, names, thickness=None, title=None, log_color=False,
 def plot_solutions(model, Ks, names, out_prefix, thickness=None, title=None,
                    log_color=False, show=False, verbose=True, captions=None,
                    groups=None, file_tags=None):
-    """One PNG per map, then optionally the interactive window with all
-    maps (key i cycles through them). file_tags gives the part of the file
-    name after "_current_", default "<k>_<name>"."""
+    """Write one PNG per current map and optionally open the window.
+
+    Args:
+        model: Dictionary returned by geometry.build_model.
+        Ks: (n_maps, n_tri, 2) sheet current densities (A/um).
+        names: One label per map.
+        out_prefix: Prefix of the file names.
+        thickness: Film thickness (um) or None.
+        title: Common title prefix.
+        log_color: Logarithmic colour scale.
+        show: Open the interactive window after writing (key i cycles).
+        verbose: Print the written file names.
+        captions: One title per map.
+        groups: Colour-scale group of each map.
+        file_tags: Part of each file name after "_current_", default
+            "<k>_<name>".
+
+    Returns:
+        List of the written PNG paths.
+    """
     v = make_view(model, Ks, names, thickness, title, log_color, show,
                   captions=captions, groups=groups)
     files = []
@@ -234,12 +324,20 @@ def plot_solutions(model, Ks, names, out_prefix, thickness=None, title=None,
 
 # ----------------------------------------------------------------------
 def inverse_eigenvalues(M):
-    """Eigenvalues of M^-1 in mA/Phi0, M being in henry.
+    """Return the eigenvalues of M^-1 in mA/Phi0.
 
-    M^-1 maps fluxes to currents. Its eigenvalue lambda_k (A/Wb) multiplied
-    by Phi0 is the current, along the k-th eigen-direction, producing one
-    flux quantum. Returns (values in mA/Phi0 or None, condition number or
-    None, message)."""
+    M^-1 maps fluxes to currents. An eigenvalue lambda_k (A/Wb) multiplied by
+    Phi0 is the current along the k-th eigen-direction that produces one flux
+    quantum.
+
+    Args:
+        M: (n_surfaces, n_sources) mutual-inductance matrix (H).
+
+    Returns:
+        Tuple (values, cond, message): complex or real array in mA/Phi0 sorted
+        by increasing modulus, or None if M is empty, not square or singular;
+        condition number or None; "ok" or the reason of the failure.
+    """
     M = np.asarray(M, dtype=float)
     if M.ndim != 2 or M.size == 0:
         return None, None, "M is empty"
@@ -256,7 +354,16 @@ def inverse_eigenvalues(M):
 
 
 def _fmt_c(z, fmt="{:.6g}"):
-    """Formats a possibly complex number."""
+    """Format a real or complex number.
+
+    Args:
+        z: Number.
+        fmt: Format string of one real part.
+
+    Returns:
+        String; the imaginary part is written as "+ b i" only if it is not
+        negligible.
+    """
     z = complex(z)
     if abs(z.imag) <= 1e-9 * max(abs(z.real), 1e-300):
         return fmt.format(z.real)
@@ -265,8 +372,16 @@ def _fmt_c(z, fmt="{:.6g}"):
 
 
 def _bridge_table(fits, snap_deg=None):
-    """Markdown lines describing the rectangles that replace the layer-2
-    polygons."""
+    """Return the Markdown lines of the bridge rectangles.
+
+    Args:
+        fits: Dictionaries of rectfit.fit_rectangle with the key index
+            (lengths in um, angles in degrees).
+        snap_deg: Snap angle quoted in the text (degrees), None to omit it.
+
+    Returns:
+        List of Markdown lines.
+    """
     L = ["## Bridges (layer 2) replaced by rectangles\n",
          "Each layer-2 polygon P is replaced by the rectangle R minimising "
          "|P xor R|. IoU = |P n R| / |P u R|, deviation = largest distance "
@@ -288,7 +403,15 @@ def _bridge_table(fits, snap_deg=None):
     return L
 
 def _invocation_lines(args):
-    """Markdown lines giving the program version and how it was called."""
+    """Return the Markdown lines on the program version and the call.
+
+    Args:
+        args: Report arguments, with the optional keys invocation and
+            version_info.
+
+    Returns:
+        List of Markdown lines.
+    """
     inv = args.get('invocation') or {}
     vi = args.get('version_info') or version_info()
     L = ["## Program and invocation\n"]
@@ -324,6 +447,14 @@ def _invocation_lines(args):
 
 
 def _options_appendix(args):
+    """Return the appendix listing the value and origin of every option.
+
+    Args:
+        args: Report arguments, with the optional key invocation.
+
+    Returns:
+        List of Markdown lines, empty if run was called from Python.
+    """
     inv = args.get('invocation') or {}
     opts = inv.get('options')
     if not opts:
@@ -338,7 +469,16 @@ def _options_appendix(args):
 
 
 def _field_lines(model, res, args):
-    """Markdown lines of the response to the applied field."""
+    """Return the report section of the response to the applied field.
+
+    Args:
+        model: Model dictionary.
+        res: Result dictionary of solve_model.
+        args: Report arguments (loop_z in um).
+
+    Returns:
+        List of Markdown lines, empty without applied field.
+    """
     fr = res.get('field')
     if fr is None:
         return []
@@ -393,9 +533,24 @@ def _field_lines(model, res, args):
 
 
 def write_report(path, model, res, sols, args, files):
-    """Markdown report. The program version and the command line come
-    first, then the mutual-inductance matrix, the eigenvalues of its
-    inverse and, with --Bext, the flux concentrations."""
+    """Write the Markdown report.
+
+    The program version and the command line come first, then the
+    mutual-inductance matrix, the eigenvalues of its inverse and, with --Bext,
+    the flux concentrations.
+
+    Args:
+        path: Output file.
+        model: Model dictionary.
+        res: Result dictionary of solve_model (H, Wb, J, A).
+        sols: List of solver solutions, one per source.
+        args: Report arguments (gds, thickness and lambda_L in um, L_square in
+            H, seg_len and loop_z in um, solver options, invocation).
+        files: Output files to list.
+
+    Returns:
+        path.
+    """
     asm = model['assembly']
     snames = list(model['source_names'])
     lnames = [r['name'] for r in model['rings']]
@@ -634,23 +789,51 @@ def solve_model(model, seg_len, out_prefix="scdc", loop_z=0.0, plot=True,
                 grid=None, log_color=False, nonlinear=False, nl_tol=1e-4,
                 nl_maxiter=20, backend="auto", thickness=None, verbose=True,
                 report=True, report_args=None, Bext=None):
-    """Solves the problem of `model` once per injection polygon, then, if
-    Bext (uT) is given, once more for the uniform field Bext along +z with
-    no injected current. Writes the outputs and returns (sols, res).
-    `model` is the dictionary produced by geometry.build_model, or any
-    dictionary with the same keys (this allows tests without the GDS tool
-    chain). `terminal_sets` may be empty when Bext is given.
+    """Solve a model once per injection polygon, and once for the field.
 
-    res contains
-        M        (n_surfaces, n_sources) mutual inductances in henry
-        flux     (n_surfaces, n_sources) fluxes in weber
-        energy, L_eff (n_sources,)
-        junction_current, junction_LJ (n_sources, n_junctions)
-        inv_eigenvalues (n,) complex, in mA/Phi0, or None
-        field    None, or a dictionary with Bext_uT, Bext_T, K (n_tri, 2),
-                 flux, flux_applied, area, concentration (n_surfaces,),
-                 energy, m_z (A.um^2), check = Bext m_z / (-2 E),
-                 junction_current, junction_LJ (n_junctions,), solution
+    The computation is done for each terminal set and, if Bext is given, once
+    more for the uniform field Bext along +z with no injected current. The
+    output files are then written.
+
+    Args:
+        model: Dictionary of geometry.build_model, or any dictionary with the
+            same keys (this allows tests without the GDS tool chain).
+            terminal_sets may be empty when Bext is given.
+        seg_len: Edge segment length of the mesh (um); half of it is the
+            integration step of the flux.
+        out_prefix: Prefix of the output files.
+        loop_z: Altitude of the flux surfaces (um).
+        plot: Write the current maps.
+        show: Open the interactive window; the maps are then written even if
+            plot is False.
+        dense: Use the dense reference assembly.
+        near_cells: pFFT precorrection radius in grid cells.
+        near_hmax: Cap (um) on the triangle size in that radius.
+        grid: pFFT grid spacing (um), None for the median triangle size.
+        log_color: Logarithmic colour scale of the maps.
+        nonlinear: Iterate L_J(I) = L_J0 / sqrt(1 - (I/I_c)^2).
+        nl_tol: Largest relative change of L_J at which the iteration stops.
+        nl_maxiter: Maximum number of nonlinear iterations.
+        backend: "auto", "numpy", "mlx" or "torch".
+        thickness: Film thickness (um) or None, stored with the results.
+        verbose: Print progress and results.
+        report: Write the Markdown report.
+        report_args: Extra entries for the report.
+        Bext: Applied field (uT) or None.
+
+    Returns:
+        Tuple (sols, res). sols is a list of solutions, one per source. res has
+        the keys M ((n_surfaces, n_sources), H), flux (same shape, Wb), energy
+        (J) and L_eff (H), of shape (n_sources,), junction_current (A) and
+        junction_LJ (H), of shape (n_sources, n_junctions), inv_eigenvalues
+        (mA/Phi0) or None, cond, inv_message, source_names, loop_names, files
+        and field. field is None, or a dictionary with Bext_uT, Bext_T, center
+        (um), K ((n_tri, 2), A/um), flux, flux_applied, flux_screening (Wb),
+        area (um^2), concentration, energy (J), m_z (A.um^2), check =
+        Bext m_z / (-2 E), junction_current, junction_LJ and solution.
+
+    Raises:
+        ValueError: If there is neither a terminal set nor a field.
     """
     asm = model['assembly']
     current = model['current']
@@ -695,6 +878,16 @@ def solve_model(model, seg_len, out_prefix="scdc", loop_z=0.0, plot=True,
     contacts = model.get('contacts', [])
 
     def _solve(terminals, kernel=None, drive=None):
+        """Solve one linear problem with the dense or the pFFT solver.
+
+        Args:
+            terminals: List of solver.Terminal (currents in A).
+            kernel: Shared FastKernel, unused with the dense solver.
+            drive: Drive vector of the applied field, or None.
+
+        Returns:
+            Solution with its energy (J).
+        """
         if dense:
             s = solve_currents(asm, terminals, contacts, pillar_L=pL,
                                drive=drive, verbose=verbose)
@@ -713,8 +906,15 @@ def solve_model(model, seg_len, out_prefix="scdc", loop_z=0.0, plot=True,
                                            verbose=verbose)
 
     def _solve_case(terminals, drive=None):
-        """One computation, the junctions restarting from their
-        small-current inductance. Returns (sol, I_J, L_J)."""
+        """Solve one case, the junctions restarting from their linear value.
+
+        Args:
+            terminals: List of solver.Terminal, empty for the field case.
+            drive: Drive vector of the applied field, or None.
+
+        Returns:
+            Tuple (solution, junction currents (A), junction inductances (H)).
+        """
         for jn in junctions:
             jn['LJ'] = jn['LJ0']
             jn['Lambda'] = jn['LJ'] / (MU0 * jn['F'])
@@ -958,14 +1158,46 @@ def run(gds, seg_len, thickness=None, lambda_L=None, L_square=None,
         log_color=False, nonlinear=False, mesh_only=False,
         nl_tol=1e-4, nl_maxiter=20, backend="auto", verbose=True,
         Bext=None, invocation=None, **kw):
-    """Builds the model from the GDS and solves it once per injection
-    polygon, and once more for the applied field if Bext (uT, along +z) is
-    given. Returns (model, sols, res) with sols a list of Solution, one per
-    layer-3 polygon, and res the dictionary described in solve_model.
+    """Build the model from a GDS and solve it.
 
-    invocation : dictionary describing the command line, filled by main().
-    When run() is called directly from Python, the report gives the call
-    with its arguments instead."""
+    The model is solved once per injection polygon, and once more for the
+    applied field if Bext is given.
+
+    Args:
+        gds: Path of the GDS file.
+        seg_len: Edge segment length near the region of interest (um).
+        thickness: Thickness of the layer-1 film (um).
+        lambda_L: London penetration depth (um).
+        L_square: Sheet inductance of layer 1 (H per square).
+        current: Injected current (A).
+        out_prefix: Prefix of the output files.
+        loop_z: Altitude of the flux surfaces (um).
+        plot: Write the current maps.
+        show: Open the interactive window.
+        dense: Dense reference assembly.
+        near_cells: pFFT precorrection radius in grid cells.
+        near_hmax: Cap (um) on the triangle size in that radius.
+        grid: pFFT grid spacing (um).
+        log_color: Logarithmic colour scale.
+        nonlinear: Iterate the junction inductances.
+        mesh_only: Stop after the mesh, write <out_prefix>_mesh.png and print
+            statistics.
+        nl_tol: Convergence criterion of the nonlinear iteration.
+        nl_maxiter: Maximum number of nonlinear iterations.
+        backend: "auto", "numpy", "mlx" or "torch".
+        verbose: Print progress.
+        Bext: Uniform field along +z (uT), None for no field.
+        invocation: Dictionary describing the command line, filled by main().
+            None records the Python call instead.
+        **kw: Other keyword arguments of geometry.build_model.
+
+    Returns:
+        Tuple (model, sols, res), see solve_model. With mesh_only, sols and res
+        are None.
+
+    Raises:
+        ValueError: From geometry.build_model and solve_model.
+    """
     call = dict(seg_len=seg_len, thickness=thickness, lambda_L=lambda_L,
                 L_square=L_square, current=current, out_prefix=out_prefix,
                 loop_z=loop_z, plot=plot, show=show, dense=dense,
@@ -1009,8 +1241,11 @@ def run(gds, seg_len, thickness=None, lambda_L=None, L_square=None,
 
 # ----------------------------------------------------------------------
 def _process_command():
-    """Command line of the running process, as typed in the terminal (up
-    to the quoting of the shell)."""
+    """Return the command line of the running process.
+
+    Returns:
+        The command as typed, up to the quoting of the shell.
+    """
     orig = getattr(sys, "orig_argv", None)          # Python >= 3.10
     if orig:
         return shlex.join([os.path.basename(orig[0])] + list(orig[1:]))
@@ -1023,7 +1258,14 @@ def _process_command():
 
 
 def _unset_meaning(a):
-    """Value taken by the options left at None, keyed by option string."""
+    """Return the value taken by each option left at None.
+
+    Args:
+        a: Parsed argparse namespace (seg and bridge_height in um).
+
+    Returns:
+        Dictionary {option string: explanation}.
+    """
     seg = a.seg
     return {
         "--thickness": "not used" if a.Lsq is not None else "not set",
@@ -1051,8 +1293,18 @@ def _unset_meaning(a):
 
 
 def _describe_options(parser, ns, argv):
-    """Equivalent command with every option explicit, list of
-    (option, value, origin) and lists of unset options and absent flags."""
+    """Describe the parsed command line for the report.
+
+    Args:
+        parser: The argparse parser of main.
+        ns: Parsed namespace.
+        argv: List of command-line arguments.
+
+    Returns:
+        Tuple (equivalent, table, unset, off): the command with every set
+        option written out, a list of (option, value, origin), the options
+        left unset and the flags not given.
+    """
     # options given on the command line: parse again with every default
     # suppressed, abbreviations being resolved by argparse itself
     saved = [(act, act.default) for act in parser._actions]
@@ -1095,6 +1347,17 @@ def _describe_options(parser, ns, argv):
 
 
 def main(argv=None):
+    """Run scdc from the command line.
+
+    Args:
+        argv: List of arguments, None for sys.argv[1:]. Lengths are in um,
+            --current in A, --Bext in uT, --Lsq and --bridge-Lsq in pH per
+            square.
+
+    Raises:
+        SystemExit: On a wrong command line, --help and --version.
+        ValueError: From run.
+    """
     p = argparse.ArgumentParser(
         description="DC current density and mutual inductances in a "
                     "superconducting circuit described by a GDS. Each "

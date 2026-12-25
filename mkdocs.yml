@@ -1,0 +1,66 @@
+site_name: scdc
+site_description: DC current density and mutual inductances in superconducting circuits
+repo_url: "https://github.com/QuDigy-org/scdc"
+repo_name: "QuDigy-org/scdc"
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.top
+    - search.highlight
+  font:
+    heading: Rubik
+    text: Roboto
+  icon:
+    logo: material/cat
+
+nav:
+  - Home: index.md
+  - User guide: user_guide.md
+  - Examples: examples.md
+  - Theory: theory.md
+  - API reference: api_reference/
+
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.arithmatex:
+      generic: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+plugins:
+  - gen-files:
+      scripts:
+        - docs/scripts/auto_api.py
+  - literate-nav:
+      nav_file: SUMMARY.md
+  - section-index
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            show_source: false
+            show_root_heading: true
+            docstring_style: google
+            docstring_options:
+              ignore_init_summary: true
+              warn_missing_types: false
+            docstring_section_style: table
+            heading_level: 1
+            merge_init_into_class: true
+            separate_signature: true
+            show_root_full_path: false
+            show_signature_annotations: true
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            summary: true
+  - search

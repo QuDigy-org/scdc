@@ -1,9 +1,8 @@
-"""
-rectfit.py -- Closest rectangle to a polygon, pure numpy.
+"""Closest rectangle to a polygon, with numpy (scipy for the convex hull).
 
-Used by geometry.build_model to replace every layer-2 polygon (airbridge)
+geometry.build_model uses it to replace every layer-2 polygon (airbridge)
 by an exact rectangle. A polygon is given as a list of rings, exterior
-first and holes after, each an (N, 2) array, open or closed, in any
+first and holes after, each an (N, 2) array in um, open or closed, in any
 orientation.
 
 Definition
@@ -55,13 +54,34 @@ import numpy as np
 
 # ----------------------------------------------------------------------
 def _signed_area(r):
+    """Return the signed area of a ring (N, 2) in um, positive if anticlockwise.
+
+    Args:
+        r: Open ring (um).
+
+    Returns:
+        Area in um^2.
+    """
     x, y = r[:, 0], r[:, 1]
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
 def _clean_rings(rings):
-    """Open rings, float64, exterior counter-clockwise, holes clockwise.
-    Consecutive duplicate vertices are removed."""
+    """Open and orient the rings of a polygon.
+
+    The exterior becomes counter-clockwise, the holes clockwise, and
+    consecutive duplicate vertices are removed. Holes with fewer than 3
+    vertices are dropped.
+
+    Args:
+        rings: List of (N, 2) arrays (um), exterior first.
+
+    Returns:
+        List of open float arrays.
+
+    Raises:
+        ValueError: If the exterior has fewer than 3 vertices.
+    """
     out = []
     for k, r in enumerate(rings):
         r = np.asarray(r, dtype=float)
@@ -82,9 +102,9 @@ def _clean_rings(rings):
 
 
 def polygon_moments(rings):
-    """Area, centroid and covariance per unit area of a polygon with holes.
+    """Return area, centroid and covariance of a polygon with holes.
 
-    Green's theorem on each ring, with c_i = x_i y_{i+1} - x_{i+1} y_i,
+    Green's theorem on each ring, with c_i = x_i y_{i+1} - x_{i+1} y_i:
 
         A    = (1/2)  sum c_i
         S_x  = (1/6)  sum (x_i + x_{i+1}) c_i
@@ -93,8 +113,17 @@ def polygon_moments(rings):
                            + x_{i+1} y_i) c_i
 
     computed relative to the mean exterior vertex to avoid cancellation on
-    chips several millimetres across. Rings must be oriented as returned
-    by _clean_rings.
+    chips several millimetres across.
+
+    Args:
+        rings: Rings oriented as returned by _clean_rings (um).
+
+    Returns:
+        Tuple (A, centroid, S): area (um^2), (2,) centroid (um) and 2 x 2
+        covariance per unit area (um^2).
+
+    Raises:
+        ValueError: If the area is zero or negative.
     """
     o = rings[0].mean(axis=0)
     A = Sx = Sy = Ixx = Iyy = Ixy = 0.0
@@ -117,7 +146,15 @@ def polygon_moments(rings):
 
 
 def _min_area_rect_angle(pts):
-    """Angle (rad) of one side of the minimum-area bounding rectangle."""
+    """Return the orientation of the minimum-area bounding rectangle.
+
+    Args:
+        pts: (N, 2) points (um).
+
+    Returns:
+        Angle (rad, in [0, pi/2)) of one side, or None if the convex hull
+        fails.
+    """
     from scipy.spatial import ConvexHull
     try:
         h = pts[ConvexHull(pts).vertices]
@@ -135,8 +172,17 @@ def _min_area_rect_angle(pts):
 
 # ----------------------------------------------------------------------
 def _frame(theta):
-    """Unit vectors (e1, e2) of the frame rotated by theta. Exact for
-    multiples of pi/2, so that a snapped rectangle is exactly axis-aligned."""
+    """Return the unit vectors of the frame rotated by theta.
+
+    They are exact for multiples of pi/2, so that a snapped rectangle is
+    exactly axis-aligned.
+
+    Args:
+        theta: Angle (rad).
+
+    Returns:
+        Tuple (e1, e2) of (2,) arrays.
+    """
     k = theta / (np.pi / 2)
     if abs(k - round(k)) < 1e-15:
         e1 = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][int(round(k)) % 4]
@@ -147,16 +193,35 @@ def _frame(theta):
 
 
 def _edges(rings_uv):
-    """All ring edges (a -> b) stacked, as (ua, va, ub, vb)."""
+    """Stack the edges of all rings.
+
+    Args:
+        rings_uv: List of open rings in the (u, v) frame (um).
+
+    Returns:
+        Tuple (ua, va, ub, vb) of arrays, one entry per edge a to b.
+    """
     a = np.vstack(rings_uv)
     b = np.vstack([np.roll(r, -1, axis=0) for r in rings_uv])
     return a[:, 0], a[:, 1], b[:, 0], b[:, 1]
 
 
 def _inside_length(E, s, lo, hi):
-    """Length of the segments {s_k} x [lo, hi] lying inside the polygon
-    whose edges are E = (ua, va, ub, vb), even-odd rule (holes included).
-    Half-open crossing test, so vertices lying on a line count once."""
+    """Return the length of vertical segments lying inside a polygon.
+
+    The segments are {s_k} x [lo, hi]. The even-odd rule is used (holes
+    included) with a half-open crossing test, so that a vertex lying on a line
+    counts once.
+
+    Args:
+        E: Edges (ua, va, ub, vb) (um).
+        s: Array of u positions (um).
+        lo: Lower v bound (um).
+        hi: Upper v bound (um).
+
+    Returns:
+        Array of lengths (um), one per position.
+    """
     ua, va, ub, vb = E
     sel = (np.maximum(ua, ub) >= s.min()) & (np.minimum(ua, ub) <= s.max())
     ua, va, ub, vb = ua[sel], va[sel], ub[sel], vb[sel]
@@ -175,12 +240,25 @@ def _inside_length(E, s, lo, hi):
 
 
 def _line_min(E, a, b, lo, hi, side, tol, n=65):
-    """Position t in [a, b] of an edge of the box minimising |P xor R|.
+    """Find the position of one box edge that minimises |P xor R|.
 
-    side = +1 for the upper edge (u1), -1 for the lower edge (u0). The 1D
-    objective is the integral of side * ((hi - lo) - 2 l(t)), minimised on
-    a grid of n points, then on the bracket around the minimum, until the
-    bracket is shorter than tol."""
+    The 1D objective is the integral of side * ((hi - lo) - 2 l(t)). It is
+    minimised on a grid of n points, then on the bracket around the minimum,
+    until the bracket is shorter than tol.
+
+    Args:
+        E: Polygon edges (um).
+        a: Lower end of the search interval (um).
+        b: Upper end of the search interval (um).
+        lo: Lower bound of the edge along the other axis (um).
+        hi: Upper bound of the edge along the other axis (um).
+        side: +1 for the upper edge (u1), -1 for the lower edge (u0).
+        tol: Bracket length at which to stop (um).
+        n: Number of samples per level.
+
+    Returns:
+        Position (um).
+    """
     h = hi - lo
     while b - a > tol:
         s = np.linspace(a, b, n)
@@ -192,7 +270,17 @@ def _line_min(E, a, b, lo, hi, side, tol, n=65):
 
 
 def _refine_box(rings_uv, box, tol, maxsweep=40):
-    """Coordinate descent on the four edges of the box (u0, u1, v0, v1)."""
+    """Refine the four edges of a box by coordinate descent.
+
+    Args:
+        rings_uv: Polygon rings in the box frame (um).
+        box: Initial (u0, u1, v0, v1) (um).
+        tol: Tolerance on the edge positions (um).
+        maxsweep: Maximum number of sweeps over the four edges.
+
+    Returns:
+        Tuple (u0, u1, v0, v1) (um).
+    """
     Eu = _edges(rings_uv)
     Ev = (Eu[1], Eu[0], Eu[3], Eu[2])            # roles of u and v swapped
     allp = np.vstack(rings_uv)
@@ -214,8 +302,17 @@ def _refine_box(rings_uv, box, tol, maxsweep=40):
 
 # ----------------------------------------------------------------------
 def _clip_box(P, box):
-    """Sutherland-Hodgman clipping of a ring (any shape) by an axis box.
-    The signed area of the result is the signed area of P n box."""
+    """Clip a ring by an axis-aligned box (Sutherland-Hodgman).
+
+    The signed area of the result is the signed area of the intersection.
+
+    Args:
+        P: (N, 2) ring (um), any shape.
+        box: (u0, u1, v0, v1) (um).
+
+    Returns:
+        Clipped ring, possibly empty.
+    """
     u0, u1, v0, v1 = box
     for d_fn in (lambda Q: Q[:, 0] - u0, lambda Q: u1 - Q[:, 0],
                  lambda Q: Q[:, 1] - v0, lambda Q: v1 - Q[:, 1]):
@@ -234,8 +331,18 @@ def _clip_box(P, box):
 
 
 def _score(rings_uv, box, area_P):
-    """(|P n R|, |P xor R|, IoU, max distance of the vertices of P to the
-    boundary of R)."""
+    """Compare a polygon with a box.
+
+    Args:
+        rings_uv: Polygon rings in the box frame (um).
+        box: (u0, u1, v0, v1) (um).
+        area_P: Polygon area (um^2).
+
+    Returns:
+        Tuple (intersection area (um^2), symmetric difference (um^2),
+        intersection over union, largest distance (um) of a polygon vertex to
+        the box boundary).
+    """
     u0, u1, v0, v1 = box
     inter = sum(_signed_area(_clip_box(r, box)) if len(r) else 0.0
                 for r in rings_uv)
@@ -254,28 +361,43 @@ def _score(rings_uv, box, area_P):
 
 
 def _to_frame(rings, c, theta):
+    """Express rings in the frame of origin c rotated by theta.
+
+    Args:
+        rings: List of (N, 2) arrays (um).
+        c: (2,) origin (um).
+        theta: Frame angle (rad).
+
+    Returns:
+        List of (N, 2) arrays of (u, v) coordinates (um).
+    """
     e1, e2 = _frame(theta)
     return [np.column_stack([(r - c) @ e1, (r - c) @ e2]) for r in rings]
 
 
 # ----------------------------------------------------------------------
 def fit_rectangle(rings, refine=True, snap_deg=0.0, tol=None):
-    """Closest rectangle to a polygon in the sense of |P xor R|.
+    """Fit the closest rectangle to a polygon, in the sense of |P xor R|.
 
-    rings    : list of (N, 2) arrays, exterior first, holes after.
-    refine   : False keeps the moment-matched rectangle (steps 1-2 only).
-    snap_deg : if the tilt of the rectangle to the x or y axis is at most
-               snap_deg degrees, it is rotated about its centre to be
-               exactly axis-aligned.
-    tol      : tolerance on the edge positions (um), default 1e-10 times
-               the size of the polygon.
+    Args:
+        rings: List of (N, 2) arrays (um), exterior first, holes after.
+        refine: False keeps the moment-matched rectangle (steps 1 and 2 only).
+        snap_deg: If the tilt of the rectangle to the x or y axis is at most
+            this angle (degrees), it is rotated about its centre to be exactly
+            axis-aligned. 0 disables.
+        tol: Tolerance on the edge positions (um), None for 1e-10 times the
+            size of the polygon.
 
-    Returns a dict with
-        center (2,), angle (deg, long side, in (-90, 90]), length >= width,
-        corners (4, 2) counter-clockwise, area_polygon, sym_diff (area of
-        P xor R), iou, dmax (largest distance of a polygon vertex to the
-        rectangle boundary), n_vertices, n_holes, snapped (bool),
-        tilt_before_snap (deg).
+    Returns:
+        Dictionary with center ((2,), um), angle (degrees, of the long side, in
+        (-90, 90]), length >= width (um), corners ((4, 2), counter-clockwise,
+        um), area_polygon and sym_diff (um^2), iou, dmax (um, largest distance
+        of a polygon vertex to the rectangle boundary), n_vertices, n_holes,
+        snapped (bool) and tilt_before_snap (degrees).
+
+    Raises:
+        ValueError: If the exterior ring is degenerate or the area is not
+            positive.
     """
     R = _clean_rings(rings)
     A, c, S = polygon_moments(R)
@@ -341,7 +463,15 @@ def fit_rectangle(rings, refine=True, snap_deg=0.0, tol=None):
 
 
 def rect_overlap_area(fa, fb):
-    """Area of the intersection of two fitted rectangles."""
+    """Return the intersection area of two fitted rectangles.
+
+    Args:
+        fa: Dictionary returned by fit_rectangle.
+        fb: Dictionary returned by fit_rectangle.
+
+    Returns:
+        Area in um^2.
+    """
     d = np.linalg.norm(fa['center'] - fb['center'])
     if d > 0.5 * (np.hypot(fa['length'], fa['width'])
                   + np.hypot(fb['length'], fb['width'])):
@@ -359,6 +489,19 @@ if __name__ == "__main__":
     rng = np.random.default_rng(3)
 
     def rect_ring(cx, cy, L, W, ang_deg, n_per_side=1):
+        """Build the ring of a rectangle for the self-test.
+
+        Args:
+            cx: Centre x (um).
+            cy: Centre y (um).
+            L: Length (um).
+            W: Width (um).
+            ang_deg: Angle of the length (degrees).
+            n_per_side: Number of vertices per side.
+
+        Returns:
+            (4 * n_per_side, 2) array (um).
+        """
         t = np.radians(ang_deg)
         e1 = np.array([np.cos(t), np.sin(t)]); e2 = np.array([-e1[1], e1[0]])
         cs = [(-L/2, -W/2), (L/2, -W/2), (L/2, W/2), (-L/2, W/2)]
@@ -371,6 +514,21 @@ if __name__ == "__main__":
         return np.array(pts)
 
     def rounded_ring(cx, cy, L, W, r, ang_deg, n_arc=24, chamfer=False):
+        """Build a rectangle with rounded or chamfered corners for the self-test.
+
+        Args:
+            cx: Centre x (um).
+            cy: Centre y (um).
+            L: Length (um).
+            W: Width (um).
+            r: Corner radius (um).
+            ang_deg: Angle of the length (degrees).
+            n_arc: Vertices per corner arc.
+            chamfer: If True, two vertices per corner, that is a chamfer.
+
+        Returns:
+            (N, 2) array (um).
+        """
         t = np.radians(ang_deg)
         e1 = np.array([np.cos(t), np.sin(t)]); e2 = np.array([-e1[1], e1[0]])
         pts = []
@@ -383,6 +541,23 @@ if __name__ == "__main__":
         return np.array(pts)
 
     def check(name, rings, L, W, ang, cx, cy, tol_len, tol_ang=1e-6, **kw):
+        """Fit a test shape and compare it with the expected rectangle.
+
+        Args:
+            name: Name of the case, printed.
+            rings: Polygon rings (um).
+            L: Expected length (um).
+            W: Expected width (um).
+            ang: Expected angle (degrees).
+            cx: Expected centre x (um).
+            cy: Expected centre y (um).
+            tol_len: Allowed error on lengths and centre (um).
+            tol_ang: Allowed error on the angle (degrees).
+            **kw: Passed to fit_rectangle.
+
+        Returns:
+            Tuple (passed, fit dictionary).
+        """
         t0 = time.time()
         f = fit_rectangle(rings, **kw)
         dt = time.time() - t0

@@ -1,52 +1,51 @@
-"""
-core.py -- Noyau physique du solveur de densite de courant DC
-dans des films supraconducteurs minces (modele de London 2D).
+"""Physical kernel of the DC current-density solver for thin superconducting films.
 
-Unite de longueur : le micron. Courants en A, flux en Wb, inductances en H.
+The model is the two-dimensional London model. Lengths are in um, currents in A,
+fluxes in Wb and inductances in H.
 
-Le noyau ne depend que de numpy / scipy. Il travaille sur un maillage
-triangulaire deja construit, ce qui permet de le tester independamment
-de la chaine GDS -> polygones -> maillage.
+The kernel depends on numpy and scipy only. It works on a triangular mesh that
+is already built, so it can be tested independently of the chain
+GDS -> polygons -> mesh.
 
 Formulation
 -----------
-Chaque film est traite comme une feuille de courant K (A/um) situee a
-une altitude z_s. L'energie totale s'ecrit
+Each film is treated as a current sheet K (A/um) at altitude z_s. The total
+energy is
 
     E[K] = (mu0*Lambda/2) * Int |K|^2 dA
          + (mu0/(8*pi)) * IntInt K(r).K(r') / |r-r'| dA dA'
 
-Le premier terme est l'energie cinetique des paires de Cooper
-(Lambda = lambda*coth(d/lambda), avec la limite mince Lambda = lambda^2/d),
-le second est l'energie magnetique du champ rayonne.
+The first term is the kinetic energy of the Cooper pairs
+(Lambda = lambda*coth(d/lambda), with the thin limit Lambda = lambda^2/d), the
+second one is the magnetic energy of the radiated field.
 
-En regime DC etabli, E = 0 dans le supraconducteur, donc le reseau est
-purement inductif. Si le circuit est refroidi en champ nul puis le courant
-monte de 0 a I, la distribution finale est l'unique minimum de E sous les
-contraintes de conservation du courant, d'injection aux terminaux, et de
-quantification du fluxoide (n = 0 par defaut dans chaque trou).
+In the established DC regime E = 0 in the superconductor, so the network is
+purely inductive. If the circuit is cooled in zero field and the current is then
+ramped from 0 to I, the final distribution is the unique minimum of E under the
+constraints of current conservation, of injection at the terminals and of
+fluxoid quantisation (n = 0 by default in each hole).
 
-La stationnarite de E redonne l'equation de London integree sur l'epaisseur
+Stationarity of E gives the London equation integrated over the thickness
 
     mu0 * Lambda * K(r) + A(r) = - (hbar/(2e)) * grad(theta)
 
-et la condition de fluxoide Int_C (mu0*Lambda*K + A).dl = n*Phi0 autour de
-chaque trou.
+and the fluxoid condition Int_C (mu0*Lambda*K + A).dl = n*Phi0 around each hole.
 
 Discretisation
 --------------
-K est constant par triangle. On ecrit K = K_seed + somme(alpha_b * F_b)
-+ z x grad(g), ou
-  - K_seed est une distribution admissible quelconque (obtenue par un
-    probleme resistif auxiliaire) qui porte l'injection aux terminaux,
-  - F_b sont les champs de boucle associes aux ponts (airbridges), qui
-    portent le transfert vertical de courant entre feuilles,
-  - g est une fonction de courant P1 nodale, constante sur chaque contour
-    de chaque feuille (une constante libre par trou, fixee a 0 sur le
-    contour exterieur de chaque composante connexe).
+K is constant on each triangle and written as
+K = K_seed + sum(alpha_b * F_b) + z x grad(g), where
 
-Le minimum de E est alors solution d'un systeme lineaire dense de taille
-(nombre de degres de liberte de g) + (nombre de boucles de ponts).
+- K_seed is any admissible distribution (obtained from an auxiliary resistive
+  problem) that carries the injection at the terminals,
+- F_b are the loop fields of the airbridges, which carry the vertical transfer
+  of current between sheets,
+- g is a nodal P1 stream function, constant on each contour of each sheet (one
+  free constant per hole, fixed to 0 on the outer contour of each connected
+  component).
+
+The minimum of E is then the solution of a dense linear system of size
+(number of degrees of freedom of g) + (number of bridge loops).
 """
 
 from __future__ import annotations
@@ -64,10 +63,16 @@ PHI0 = 2.067833848e-15         # Wb
 
 
 def sheet_inductance_to_Lambda(L_square: float) -> float:
-    """Lambda (um) a partir de l'inductance cinetique par carre L_square (H).
+    """Convert a kinetic sheet inductance into the effective penetration depth.
 
-    L_square = mu0 * Lambda, donc Lambda = L_square / mu0.
-    Pour un film mince L_square = mu0 * lambda^2 / d = hbar * R_square / (pi * Delta).
+    L_square = mu0 * Lambda, hence Lambda = L_square / mu0. For a thin film
+    L_square = mu0 * lambda^2 / d = hbar * R_square / (pi * Delta).
+
+    Args:
+        L_square: Kinetic inductance per square, in H (not pH).
+
+    Returns:
+        Lambda, in um.
     """
     return float(L_square) / MU0
 
@@ -80,13 +85,29 @@ H_PLANCK = 6.62607015e-34
 
 def josephson_inductance(EJ_GHz=None, EJ_J=None, Ic_A=None, LJ_H=None,
                          Rn_Ohm=None, Delta_ueV=None):
-    """Inductance Josephson lineaire L_J = Phi0 / (2 pi I_c) en henry.
+    """Compute the linear Josephson inductance L_J = Phi0 / (2 pi I_c).
 
-    Une seule des entrees suffit. Conversions :
-        E_J = Phi0 I_c / (2 pi)           E_J [GHz] = E_J / h * 1e-9
+    One input is enough (Rn_Ohm needs Delta_ueV with it). If several are given,
+    the first of LJ_H, Ic_A, EJ_J, EJ_GHz, Rn_Ohm is used and the others are
+    ignored without a message. The conversions are
+
+        E_J = Phi0 I_c / (2 pi),   E_J [GHz] = E_J / h * 1e-9
         L_J = (Phi0 / 2 pi)^2 / E_J
-        Ambegaokar-Baratoff a T = 0 : I_c R_n = pi Delta / (2 e)
-    Retourne (L_J, I_c, E_J_joule).
+        Ambegaokar-Baratoff at T = 0: I_c R_n = pi Delta / (2 e)
+
+    Args:
+        EJ_GHz: Josephson energy E_J / h, in GHz.
+        EJ_J: Josephson energy, in J.
+        Ic_A: Critical current, in A.
+        LJ_H: Josephson inductance, in H.
+        Rn_Ohm: Normal-state resistance, in ohm.
+        Delta_ueV: Superconducting gap, in micro-eV (used with Rn_Ohm).
+
+    Returns:
+        Tuple (L_J in H, I_c in A, E_J in J).
+
+    Raises:
+        ValueError: If no input is given, or if Rn_Ohm is given without Delta_ueV.
     """
     phi0_2pi = PHI0 / (2 * np.pi)
     if LJ_H is not None:
@@ -110,11 +131,18 @@ def josephson_inductance(EJ_GHz=None, EJ_J=None, Ic_A=None, LJ_H=None,
 
 
 def effective_penetration_depth(lambda_L: float, thickness: float) -> float:
-    """Lambda = lambda * coth(d/lambda).
+    """Compute the effective penetration depth Lambda = lambda * coth(d/lambda).
 
-    Limite d << lambda : Lambda -> lambda^2/d.
-    Limite d >> lambda : Lambda -> lambda.
-    La longueur de Pearl correspondante vaut 2*Lambda.
+    For d << lambda, Lambda tends to lambda^2/d; for d >> lambda, to lambda. The
+    corresponding Pearl length is 2*Lambda. Below d/lambda = 1e-6 the thin limit is
+    returned.
+
+    Args:
+        lambda_L: London penetration depth lambda, in um (not zero).
+        thickness: Film thickness d, in um (not zero).
+
+    Returns:
+        Lambda, in um.
     """
     x = thickness / lambda_L
     if x < 1e-6:
@@ -126,16 +154,30 @@ def effective_penetration_depth(lambda_L: float, thickness: float) -> float:
 # Structures de maillage
 # ----------------------------------------------------------------------
 class Sheet:
-    """Une feuille supraconductrice plane maillee en triangles.
+    """A flat superconducting sheet meshed with triangles.
 
-    points    : (N,2) coordonnees en um
-    triangles : (M,3) indices
-    z         : altitude en um
-    Lambda    : longueur de penetration effective en um
-    name      : identifiant
+    Attributes:
+        points: (N, 2) node coordinates, in um.
+        triangles: (M, 3) node indices.
+        z: Altitude of the sheet, in um.
+        Lambda: (M,) effective penetration depth of each triangle, in um.
+        name: Identifier.
     """
 
     def __init__(self, points, triangles, z=0.0, Lambda=0.1, name="sheet"):
+        """Store the mesh of the sheet.
+
+        Args:
+            points: (N, 2) node coordinates, in um.
+            triangles: (M, 3) node indices.
+            z: Altitude, in um.
+            Lambda: Effective penetration depth, in um. A scalar (homogeneous sheet) or
+                one value per triangle (junctions, different materials).
+            name: Identifier.
+
+        Raises:
+            ValueError: If Lambda is an array whose size is not the number of triangles.
+        """
         self.points = np.asarray(points, dtype=float)
         self.triangles = np.asarray(triangles, dtype=int)
         self.z = float(z)
@@ -152,14 +194,39 @@ class Sheet:
 
 
 class Assembly:
-    """Concatenation de plusieurs feuilles + operateurs geometriques."""
+    """Concatenation of several sheets, with their geometric operators.
+
+    Nodes and triangles are numbered globally, sheet after sheet. Sheets share no
+    node: they are connected only through the contacts given to the solvers.
+
+    Attributes:
+        points: (n_nodes, 2) coordinates, um.
+        triangles: (n_tri, 3) node indices, reoriented counter-clockwise.
+        tri_z: (n_tri,) altitude, um.
+        tri_Lambda: (n_tri,) penetration depth, um. A copy of the sheet values; it
+            may be modified in place (junction inductances).
+        area: (n_tri,) triangle area, um^2.
+        centroid: (n_tri, 2), um.
+        grad: (n_tri, 3, 2) gradients of the P1 shape functions, 1/um.
+        node_area: (n_nodes,) one third of the area of the adjacent triangles, um^2.
+        quad: (n_tri, 3, 2) quadrature points, um.
+        h_tri: (n_tri,) triangle size sqrt(area), um.
+        node_offset, tri_offset: First global index of each sheet.
+        node_sheet, tri_sheet: Sheet index of each node and triangle.
+    """
 
     def __init__(self, sheets):
+        """Assemble the sheets.
+
+        Args:
+            sheets: Iterable of Sheet. A zero-area triangle gives a division by zero.
+        """
         self.sheets = list(sheets)
         self._build()
 
     # ---------------- construction ----------------
     def _build(self):
+        """Concatenate the sheets and compute the geometric quantities of the triangles."""
         pts, tris, zs, lam = [], [], [], []
         self.node_offset, self.tri_offset, self.node_sheet, self.tri_sheet = [], [], [], []
         n0 = t0 = 0
@@ -221,10 +288,16 @@ class Assembly:
 
     # ---------------- topologie ----------------
     def boundary_loops(self):
-        """Retourne (loops, node_loop) : contours du maillage.
+        """Find the contours of the mesh, i.e. the chains of edges used by one triangle.
 
-        loops     : liste de listes de noeuds ordonnes
-        node_loop : tableau (n_nodes,) valant -1 hors contour
+        The chaining keeps one outgoing boundary edge per node, so a mesh in which two
+        boundaries touch at a single node is not handled. Chains of fewer than three
+        nodes are dropped.
+
+        Returns:
+            Tuple (loops, node_loop): loops is a list of ordered lists of node indices,
+            node_loop an (n_nodes,) array giving the loop of each node, -1 for a node on
+            no contour.
         """
         e = np.vstack([self.triangles[:, [0, 1]],
                        self.triangles[:, [1, 2]],
@@ -255,7 +328,12 @@ class Assembly:
         return loops, node_loop
 
     def components(self):
-        """Composantes connexes du maillage (par noeud et par triangle)."""
+        """Find the connected components of the mesh.
+
+        Returns:
+            Tuple (ncomp, labels): number of components and (n_nodes,) label of each
+            node.
+        """
         i = np.concatenate([self.triangles[:, 0], self.triangles[:, 1],
                             self.triangles[:, 2]])
         j = np.concatenate([self.triangles[:, 1], self.triangles[:, 2],
@@ -266,7 +344,11 @@ class Assembly:
         return ncomp, labels
 
     def stiffness(self):
-        """Matrice de rigidite Int grad(phi_i).grad(phi_j) dA."""
+        """Build the P1 stiffness matrix Int grad(phi_i).grad(phi_j) dA.
+
+        Returns:
+            Sparse CSR matrix (n_nodes, n_nodes), dimensionless.
+        """
         rows, cols, vals = [], [], []
         for a in range(3):
             for b in range(3):
@@ -283,15 +365,27 @@ class Assembly:
 # Probleme resistif auxiliaire (construction des champs admissibles)
 # ----------------------------------------------------------------------
 def resistive_field(asm: Assembly, loads, merge_groups=None, K_stiff=None):
-    """Champ de courant conservatif porte par des charges nodales.
+    """Compute a conservative current field carrying given nodal loads.
 
-    loads : (n_nodes,) courant injecte a chaque noeud (somme nulle par
-            composante connexe du reseau *apres* fusion).
-    merge_groups : liste de listes de noeuds forcement equipotentiels
-            (contacts parfaits entre feuilles).
+    It solves the resistive problem of unit sheet conductance, with the merged
+    nodes at the same potential and one node per connected piece pinned to V = 0.
 
-    Retourne K (n_tri,2) tel que, au sens faible,
+    Args:
+        asm: Assembly.
+        loads: (n_nodes,) current injected at each node, in A. The sum must be zero
+            on each connected piece of the network after merging.
+        merge_groups: Lists of nodes forced to the same potential (perfect contacts
+            between sheets). Each group is assumed disjoint from the others: groups
+            that share a node are not merged transitively.
+        K_stiff: Stiffness matrix, to avoid rebuilding it.
+
+    Returns:
+        (n_tri, 2) sheet current K in A/um such that, weakly,
         Int grad(phi_i).K dA = -loads_i.
+
+    Raises:
+        ValueError: If the loads do not balance on a piece of metal that has no DC
+            connection to the rest.
     """
     n = asm.n_nodes
     S = asm.stiffness() if K_stiff is None else K_stiff
@@ -343,13 +437,19 @@ def resistive_field(asm: Assembly, loads, merge_groups=None, K_stiff=None):
 # Noyau magnetique
 # ----------------------------------------------------------------------
 def _pair_kernel(asm: Assembly, rows):
-    """Bloc G[rows, :] du noyau IntInt dA dA' / |r-r'| (3D).
+    """Compute the block G[rows, :] of the kernel IntInt dA dA' / |r-r'| in 3D.
 
-    Quadrature a 3 points par triangle hors diagonale, valeur analytique
-    du disque equivalent sur la diagonale :
-        IntInt dA dA'/|r-r'| = (16*pi/3) a^3,  a = sqrt(A/pi)
-    (la distance moyenne inverse entre deux points d'un disque vaut
-     16/(3*pi*a)).
+    Three-point quadrature per triangle off the diagonal; on the diagonal, the
+    analytic value of the disk of equal area, (16*pi/3) a^3 with a = sqrt(A/pi)
+    (the mean inverse distance between two points of a disk is 16/(3*pi*a)).
+    The factor mu0/(4*pi) is not included.
+
+    Args:
+        asm: Assembly.
+        rows: Triangle indices of the rows.
+
+    Returns:
+        Dense array (len(rows), n_tri), in um^3.
     """
     qi = asm.quad[rows]                     # (n,3,2)
     zi = asm.tri_z[rows]
@@ -378,14 +478,22 @@ def _pair_kernel(asm: Assembly, rows):
 
 def assemble_reduced_system(asm: Assembly, C, B, kseed, chunk=192,
                             progress=False):
-    """Assemble la forme quadratique reduite.
+    """Assemble the reduced quadratic form of the energy (dense).
 
-    C : liste [Cx, Cy] matrices creuses (n_tri, ndof)  -- partie z x grad(g)
-    B : (n_tri, 2, nloop) champs de boucle
-    kseed : (n_tri, 2)
+    The energy is E(x) = const + b.x + x.H.x/2 with K = kseed + C g + B alpha and
+    x = (g, alpha).
 
-    Retourne H (ndof+nloop carre) et b (ndof+nloop) tels que
-        E(x) = cste + b.x + x.H.x/2
+    Args:
+        asm: Assembly.
+        C: Pair (Cx, Cy) of sparse (n_tri, ndof) matrices, the z x grad(g) part.
+        B: (n_tri, 2, nloop) bridge loop fields, in A/um per A.
+        kseed: (n_tri, 2) seed field, in A/um.
+        chunk: Number of kernel rows computed at once (memory against speed).
+        progress: Print the progress.
+
+    Returns:
+        Tuple (H, b) of sizes (ndof+nloop, ndof+nloop) and (ndof+nloop,). H is
+        symmetrised. Memory and time grow as ndof^2 and n_tri^2.
     """
     ndof = C[0].shape[1]
     nloop = B.shape[2] if B is not None and B.size else 0
@@ -441,9 +549,17 @@ def assemble_reduced_system(asm: Assembly, C, B, kseed, chunk=192,
 # Operateur z x grad(g) et reduction des degres de liberte
 # ----------------------------------------------------------------------
 def stream_operator(asm: Assembly, node_dof, ndof):
-    """Matrices creuses Cx, Cy telles que K = [Cx,Cy] @ g_dof.
+    """Build the sparse matrices Cx, Cy such that K = [Cx, Cy] @ g_dof.
 
-    K = z x grad(g) = (-dg/dy, dg/dx).
+    K = z x grad(g) = (-dg/dy, dg/dx). g is then in A and K in A/um.
+
+    Args:
+        asm: Assembly.
+        node_dof: (n_nodes,) degree of freedom of each node, -1 where g = 0.
+        ndof: Number of degrees of freedom.
+
+    Returns:
+        Tuple (Cx, Cy) of CSR matrices (n_tri, ndof), in 1/um.
     """
     rows = np.repeat(np.arange(asm.n_tri), 3)
     cols = node_dof[asm.triangles].ravel()
@@ -458,15 +574,21 @@ def stream_operator(asm: Assembly, node_dof, ndof):
 
 
 def build_dof_map(asm: Assembly):
-    """Construit la numerotation des ddl de la fonction de courant.
+    """Number the degrees of freedom of the stream function.
 
-    - noeuds interieurs : un ddl chacun
-    - chaque contour : un seul ddl partage (g constant sur un bord)
-    - contour exterieur de chaque composante connexe : ddl elimine (g = 0)
+    Interior nodes have one degree of freedom each. Each contour has a single
+    shared one (g is constant on a boundary). The outer contour of each connected
+    component (the contour of largest area) is eliminated (g = 0).
 
-    Retourne (node_dof, ndof, hole_dofs, loops).
-    hole_dofs : liste (ddl, indice_de_contour) pour les trous, utilisee
-    pour imposer le nombre de fluxoides.
+    Args:
+        asm: Assembly. Every node must belong to a triangle, else the reduced
+            system is singular.
+
+    Returns:
+        Tuple (node_dof, ndof, hole_dofs, loops). hole_dofs is a list of
+        (degree of freedom, contour index) for the holes, used to impose the number
+        of fluxoids. The contour index is the position in loops, which depends on
+        the mesh.
     """
     loops, node_loop = asm.boundary_loops()
     ncomp, lab = asm.components()
@@ -513,10 +635,21 @@ def build_dof_map(asm: Assembly):
 # Potentiel vecteur et flux
 # ----------------------------------------------------------------------
 def vector_potential(asm: Assembly, K, pts, z=0.0, near=3.0):
-    """A(r) = (mu0/4pi) * Somme_T  A_T * K_T / |r - r_T|  (Wb/um).
+    """Compute A(r) = (mu0/4pi) * Sum_T A_T * K_T / |r - r_T|.
 
-    pts : (P,2). Les triangles proches (distance < near*h_T) sont traites
-    par la quadrature a 3 points.
+    Triangles closer than near*h_T to a point are treated with the three-point
+    quadrature, the others with their centroid. Bridge pillars are not included
+    (their current is vertical).
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        pts: (P, 2) evaluation points, in um.
+        z: Altitude of the points, in um, a scalar or (P,).
+        near: Refinement distance, in units of the triangle size.
+
+    Returns:
+        (P, 2) in-plane vector potential, in Wb/um.
     """
     pts = np.atleast_2d(np.asarray(pts, dtype=float))
     z = np.atleast_1d(np.asarray(z, dtype=float))
@@ -552,15 +685,22 @@ def vector_potential(asm: Assembly, K, pts, z=0.0, near=3.0):
 
 
 def uniform_field_vector_potential(pts, Bz, center=(0.0, 0.0)):
-    """Vector potential of a uniform field B_ext = Bz z (Bz in Wb/um^2,
-    i.e. tesla * 1e-12), symmetric gauge about `center`,
+    """Vector potential of a uniform field B_ext = Bz z, in the symmetric gauge.
 
-        A_ext(r) = (Bz / 2) z x (r - r_c) = (Bz / 2) (-(y - y_c), x - x_c, 0).
+        A_ext(r) = (Bz / 2) z x (r - r_c) = (Bz / 2) (-(y - y_c), x - x_c, 0)
 
     A_ext has no z component, so it does not couple to the vertical pillar
-    currents, and curl A_ext = Bz z. The response of the film does not depend
-    on r_c (gauge invariance, see external_field_drive). Returns (P, 2) in
-    Wb/um."""
+    currents, and curl A_ext = Bz z. The response of the film does not depend on
+    r_c (gauge invariance, see external_field_drive).
+
+    Args:
+        pts: (P, 2) points, in um.
+        Bz: Field, in Wb/um^2, i.e. tesla * 1e-12.
+        center: Gauge centre r_c, in um.
+
+    Returns:
+        (P, 2) vector potential, in Wb/um.
+    """
     p = np.atleast_2d(np.asarray(pts, dtype=float))
     cx, cy = float(center[0]), float(center[1])
     return 0.5 * float(Bz) * np.column_stack([-(p[:, 1] - cy), p[:, 0] - cx])
@@ -573,35 +713,39 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
 
         G[K] = E[K] + Int K . A_ext dA ,
 
-    whose stationarity gives mu0 Lambda K + A_K + A_ext = -(hbar/2e) grad
-    theta, and whose fluxoid condition around each hole contains A_ext. With
-    K constant per triangle and A_ext linear, the integral is exactly
+    whose stationarity gives mu0 Lambda K + A_K + A_ext = -(hbar/2e) grad theta,
+    and whose fluxoid condition around each hole contains A_ext. With K constant
+    per triangle and A_ext linear, the integral is exactly
     Sum_T A_T K_T . A_ext(c_T), c_T being the centroid. The returned array
     a (n_tri, 2), a_T = A_T A_ext(c_T) in Wb.um, is that coefficient.
 
-    Gauge. Changing r_c adds grad(chi) to A_ext with chi(x, y) independent
-    of z. For K = z x grad(g) with g constant on each contour,
+    Gauge. Changing r_c adds grad(chi) to A_ext with chi(x, y) independent of z.
+    For K = z x grad(g) with g constant on each contour,
     Int (z x grad g).grad(chi) dA = Sum_contours g_c Oint grad(chi).dl = 0.
     A bridge loop closes through vertical pillars, along which d chi/dz = 0.
 
-    Contacts (bridge feet). On the mesh, the current of pillar k leaves the
-    plane at the area-weighted centroid p_k of the foot nodes of the plane
-    and enters the bridge at the centroid b_k of the foot nodes of the
-    bridge (solver._node_loads), and p_k != b_k in general. The loop is
-    closed exactly by the straight segment p_k -> b_k carried by the upward
-    pillar current I_k = D_k . K (solver.contact_current_operator), which
-    adds the term
+    Contacts (bridge feet). On the mesh, the current of pillar k leaves the plane
+    at the area-weighted centroid p_k of the foot nodes of the plane and enters the
+    bridge at the centroid b_k of the foot nodes of the bridge (solver._node_loads),
+    and p_k != b_k in general. The loop is closed exactly by the straight segment
+    p_k -> b_k carried by the upward pillar current I_k = D_k . K
+    (solver.contact_current_operator), which adds the term
 
         Sum_k I_k A_ext((p_k + b_k)/2) . (b_k - p_k)
 
-    to G. For a uniform field chi is linear, the weak form of the loop
-    fields is exact on linear functions, and the total is then exactly
-    independent of r_c. Without this term a bridge far from r_c would
-    receive a spurious drive proportional to |r_c - p_k| |b_k - p_k|.
+    to G. For a uniform field chi is linear, the weak form of the loop fields is
+    exact on linear functions, and the total is then exactly independent of r_c.
+    Without this term a bridge far from r_c would receive a spurious drive
+    proportional to abs(r_c - p_k) * abs(b_k - p_k).
 
-    The centre of the bounding box is used by default for r_c.
+    Args:
+        asm: Assembly.
+        Bz: Field, in Wb/um^2 (tesla * 1e-12).
+        center: Gauge centre r_c, in um. Default: centre of the bounding box.
+        contacts: Sequence of solver.Contact (bridge feet).
 
-    Bz in Wb/um^2 (tesla * 1e-12).
+    Returns:
+        (n_tri, 2) array a_T, in Wb.um, to pass as `drive` to the solvers.
     """
     if center is None:
         lo, hi = asm.points.min(axis=0), asm.points.max(axis=0)
@@ -617,6 +761,14 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
         c = np.zeros(len(contacts))
         for k, ct in enumerate(contacts):
             def cen(nd):
+                """Area-weighted centroid of a set of nodes.
+
+                Args:
+                    nd: Node indices.
+
+                Returns:
+                    (2,) position, in um.
+                """
                 w = asm.node_area[nd]
                 return (w[:, None] * asm.points[nd]).sum(axis=0) / w.sum()
             p, b = cen(ct.nodes_a), cen(ct.nodes_b)
@@ -628,17 +780,41 @@ def external_field_drive(asm: Assembly, Bz, center=None, contacts=()):
 
 
 def magnetic_moment_z(asm: Assembly, K, center=(0.0, 0.0)):
-    """m_z = (1/2) Int (r - r_c) x K . z dA in A.um^2.
+    """Compute m_z = (1/2) Int (r - r_c) x K . z dA.
 
-    Independent of r_c when the net current injected into the film is zero,
-    which is the case in the field response. Int K . A_ext dA = Bz m_z, so at
-    the minimum of G (linear response, no injection) Bz m_z = -2 E."""
+    The result is independent of r_c when the net current injected into the film is
+    zero, which is the case in the field response. Int K . A_ext dA = Bz m_z, so at
+    the minimum of G (linear response, no injection) Bz m_z = -2 E.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        center: r_c, in um.
+
+    Returns:
+        m_z, in A.um^2 (1e-12 A.m^2). Pillar closure segments are not included.
+    """
     c = asm.centroid - np.asarray(center, dtype=float)[None, :]
     return 0.5 * float(np.sum(asm.area * (c[:, 0] * K[:, 1] - c[:, 1] * K[:, 0])))
 
 
 def flux_through_polygon(asm: Assembly, K, ring, z=0.0, seg=None):
-    """Phi = Contour_int A.dl  (Wb) sur un polygone ferme (N,2)."""
+    """Compute the flux Phi = contour integral of A.dl over a closed polygon.
+
+    The sign follows the orientation of the ring (counter-clockwise gives the flux
+    along +z). Only one ring is integrated: holes must be subtracted by the caller.
+
+    Args:
+        asm: Assembly.
+        K: (n_tri, 2) sheet current, in A/um.
+        ring: (N, 2) polygon vertices, in um, closed or not.
+        z: Altitude of the polygon, in um.
+        seg: Largest length of an integration segment, in um. Default: median
+            triangle size.
+
+    Returns:
+        Flux, in Wb.
+    """
     ring = np.asarray(ring, dtype=float)
     if np.allclose(ring[0], ring[-1]):
         ring = ring[:-1]

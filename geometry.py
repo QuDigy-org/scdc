@@ -1,10 +1,15 @@
-"""
-geometry.py -- Lecture du GDS, booleens et maillage.
+"""GDS reading, polygon booleans and triangle meshing.
 
-Dependances optionnelles (seulement pour cette couche) :
-    gdstk     lecture GDSII
-    shapely   booleens polygonaux
-    triangle  mailleur de Shewchuk (Triangle)
+The module turns a GDS file into the dictionary that run.solve_model
+computes: the meshed metal and airbridge sheets, the junction patches, the
+bridge pillars, the injection and ground terminals and the flux surfaces.
+All lengths are in um.
+
+Optional dependencies, needed for this layer only:
+
+    gdstk     GDSII reading
+    shapely   polygon booleans
+    triangle  Shewchuk's mesher (Triangle)
 """
 
 from __future__ import annotations
@@ -21,7 +26,27 @@ except ImportError:
 
 # ----------------------------------------------------------------------
 def read_gds_layers(path, layers, cell=None, scale=1.0):
-    """Retourne {layer: shapely geometry} pour les layers demandes."""
+    """Return the merged geometry of the requested layers of a GDS file.
+
+    All polygons of a layer, at every depth of the cell hierarchy and for
+    every datatype, are merged into one shapely geometry: polygons that
+    overlap or share an edge become one. Invalid polygons are repaired with
+    a zero-width buffer.
+
+    Args:
+        path: Path of the GDS file.
+        layers: Iterable of GDS layer numbers.
+        cell: Name of the cell to read. None takes the first top-level cell.
+        scale: Factor that converts GDS user units to um.
+
+    Returns:
+        Dictionary {layer: shapely geometry, or None if the layer is empty},
+        coordinates in um.
+
+    Raises:
+        ValueError: If cell is None and the file has no top-level cell.
+        KeyError: If cell names a cell that is not in the file.
+    """
     import gdstk
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
@@ -55,7 +80,17 @@ def read_gds_layers(path, layers, cell=None, scale=1.0):
 
 
 def read_gds_labels(path, layer, cell=None, scale=1.0):
-    """Labels (x, y, texte) d'un layer."""
+    """Return the text labels of one layer.
+
+    Args:
+        path: Path of the GDS file.
+        layer: GDS layer number.
+        cell: Name of the cell to read. None takes the first top-level cell.
+        scale: Factor that converts GDS user units to um.
+
+    Returns:
+        List of tuples (x, y, text), x and y in um.
+    """
     import gdstk
     lib = gdstk.read_gds(path)
     c = lib.top_level()[0] if cell is None else {x.name: x for x in lib.cells}[cell]
@@ -67,8 +102,21 @@ def read_gds_labels(path, layer, cell=None, scale=1.0):
 
 
 def _label_names(polys, labels, prefix):
-    """Name of each polygon: the text of a GDS label lying inside it, else
-    prefix + index. Duplicate names are made unique with a numeric suffix."""
+    """Name each polygon from a GDS label lying inside it.
+
+    A polygon without a label is named prefix followed by its index. A name
+    that is used twice gets a numeric suffix (name_1, name_2, ...). If
+    several labels lie in one polygon, the first one found is used.
+
+    Args:
+        polys: List of shapely polygons, coordinates in um.
+        labels: List of tuples (x, y, text), x and y in um.
+        prefix: Prefix of the default names, "S" for sources, "L" for flux
+            surfaces.
+
+    Returns:
+        List of names, one per polygon, in the order of polys.
+    """
     from shapely.geometry import Point
     names, seen = [], {}
     for k, p in enumerate(polys):
@@ -89,8 +137,17 @@ def _label_names(polys, labels, prefix):
 
 
 def _sort_polygons(polys):
-    """Deterministic order (centroid x, then y), the GDS order being lost in
-    the boolean union."""
+    """Sort polygons by centroid x, then y.
+
+    The GDS order is lost in the boolean union, so this gives a
+    deterministic order.
+
+    Args:
+        polys: List of shapely polygons, coordinates in um.
+
+    Returns:
+        New sorted list.
+    """
     key = [(round(p.centroid.x, 6), round(p.centroid.y, 6)) for p in polys]
     order = sorted(range(len(polys)), key=lambda k: key[k])
     return [polys[k] for k in order]
@@ -104,7 +161,24 @@ _UNITS = {'ghz': 1e9, 'mhz': 1e6, 'khz': 1e3, 'hz': 1.0,
 
 
 def _parse_junction_text(text):
-    """"EJ=25GHz" -> {"EJ_GHz": 25}, "Ic=30uA" -> {"Ic_uA": 30}, ..."""
+    """Read the junction parameters from the text of a GDS label.
+
+    The text holds one or several items "name=value unit", for example
+    "EJ=25GHz", "Ic=30uA", "LJ=5nH" or "Rn=8kOhm Delta=180ueV". Names and
+    units are case insensitive, so "mOhm" is read as megaohm. Unknown names
+    are ignored. A value without unit is taken in the unit of the returned
+    key (GHz, uA, nH, Ohm, ueV).
+
+    Args:
+        text: Text of the label.
+
+    Returns:
+        Dictionary with a subset of the keys EJ_GHz (GHz), Ic_uA (uA),
+        LJ_nH (nH), Rn_Ohm (Ohm) and Delta_ueV (ueV).
+
+    Raises:
+        ValueError: If a matched value is not a number.
+    """
     import re
     out = {}
     for key, val, unit in re.findall(
@@ -126,7 +200,18 @@ def _parse_junction_text(text):
 
 
 def _norm_params(p):
-    """Cles utilisateur (unites pratiques) -> arguments de josephson_inductance."""
+    """Convert user parameters into arguments of josephson_inductance.
+
+    Args:
+        p: Dictionary with any of the keys EJ_GHz (GHz), EJ_J (J), Ic_uA
+            (uA), Ic_A (A), LJ_nH (nH), LJ_H (H), Rn_Ohm (Ohm) and Delta_ueV
+            (ueV). Other keys are dropped. Ic_A and LJ_H take precedence over
+            Ic_uA and LJ_nH.
+
+    Returns:
+        Dictionary of keyword arguments in the units of
+        core.josephson_inductance (GHz, J, A, H, Ohm, ueV).
+    """
     q = {}
     if 'EJ_GHz' in p: q['EJ_GHz'] = float(p['EJ_GHz'])
     if 'EJ_J' in p: q['EJ_J'] = float(p['EJ_J'])
@@ -140,6 +225,15 @@ def _norm_params(p):
 
 
 def _as_polygon_list(geom):
+    """Return the non-empty polygons of a shapely geometry.
+
+    Args:
+        geom: Polygon, MultiPolygon, GeometryCollection or None.
+
+    Returns:
+        List of shapely polygons. Lines, points and nested collections are
+        dropped.
+    """
     from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
     if geom is None or geom.is_empty:
         return []
@@ -151,7 +245,14 @@ def _as_polygon_list(geom):
 
 
 def _rings(geom):
-    """Tous les contours (exterieurs et interieurs) d'une geometrie."""
+    """Return all contours, exterior and interior, of a geometry.
+
+    Args:
+        geom: Shapely geometry or None, coordinates in um.
+
+    Returns:
+        List of (N, 2) arrays without the repeated closing point.
+    """
     out = []
     for p in _as_polygon_list(geom):
         out.append(np.asarray(p.exterior.coords)[:-1])
@@ -161,7 +262,19 @@ def _rings(geom):
 
 
 def _pslg(rings, tol=1e-9):
-    """Assemble un graphe rectiligne planaire a partir de contours."""
+    """Build a planar straight-line graph from closed contours.
+
+    build_model does not use this function, triangulate uses _pslg_lines.
+
+    Args:
+        rings: Iterable of (N, 2) arrays in um. Rings with fewer than 3
+            points are skipped.
+        tol: Vertices closer than about this distance (um) are merged.
+
+    Returns:
+        Tuple (vertices, segments): a (V, 2) array in um and an (S, 2) array
+        of vertex indices.
+    """
     verts, segs = [], []
     for r in rings:
         r = np.asarray(r, dtype=float)
@@ -187,7 +300,16 @@ def _pslg(rings, tol=1e-9):
 
 
 def _hole_points(geom):
-    """Un point dans chaque trou reel de la geometrie."""
+    """Return one point inside each real hole of a geometry.
+
+    Triangle uses these points to leave the holes unmeshed.
+
+    Args:
+        geom: Shapely geometry, coordinates in um.
+
+    Returns:
+        (H, 2) array in um, H = 0 if there is no hole.
+    """
     from shapely.geometry import Polygon
     pts = []
     for p in _as_polygon_list(geom):
@@ -202,9 +324,16 @@ def _hole_points(geom):
 
 
 def _densify_lines(lines, spacing):
-    """Subdivise chaque arete des polylignes a l'espacement local spacing(pts).
+    """Subdivide every edge of polylines at a local spacing.
 
-    lines : liste de tableaux (N,2), polylignes ouvertes ou fermees.
+    Args:
+        lines: List of (N, 2) arrays in um, open or closed polylines.
+        spacing: Function that takes points (N, 2) and returns the wanted
+            segment length (um) at each of them. It is evaluated at the edge
+            midpoints.
+
+    Returns:
+        List of subdivided (M, 2) arrays. Zero-length edges are removed.
     """
     out = []
     for r in lines:
@@ -229,13 +358,20 @@ def _densify_lines(lines, spacing):
 
 
 def _noded_linework(geom, extra_rings, grid=1e-4):
-    """Graphe planaire de tous les contours, calcule par GEOS.
+    """Build the noded linework of all contours with GEOS.
 
-    Les contours du metal et les contours imposes (contacts, pieds, jonctions)
-    sont reunis en un ensemble de lignes puis "nodes" : toute intersection
-    devient un sommet, tout recouvrement colineaire est fusionne. Les
-    coordonnees sont prealablement arrondies sur une grille de `grid` um.
-    Retourne une liste de polylignes ouvertes.
+    The metal contours and the imposed contours (contacts, feet, junctions)
+    are gathered into one set of lines and noded: every intersection becomes
+    a vertex and collinear overlaps are merged. Coordinates are rounded on a
+    grid before the second noding.
+
+    Args:
+        geom: Shapely geometry whose contours are used, coordinates in um.
+        extra_rings: Iterable of (N, 2) contours to add, in um.
+        grid: Rounding grid (um).
+
+    Returns:
+        List of open polylines, each an (N, 2) array in um.
     """
     import shapely
     from shapely.geometry import LineString, MultiLineString
@@ -255,7 +391,16 @@ def _noded_linework(geom, extra_rings, grid=1e-4):
 
 
 def _pslg_lines(lines, tol=1e-7):
-    """PSLG (sommets, segments) a partir de polylignes ouvertes."""
+    """Build a planar straight-line graph from open polylines.
+
+    Args:
+        lines: List of (N, 2) arrays in um.
+        tol: Vertices closer than about this distance (um) are merged.
+
+    Returns:
+        Tuple (vertices, segments): a (V, 2) array in um and an (S, 2) array
+        of vertex indices, without empty or duplicate segments.
+    """
     verts, segs = [], []
     for r in lines:
         n0, m = len(verts), len(r)
@@ -276,18 +421,34 @@ def _pslg_lines(lines, tol=1e-7):
 
 def triangulate(geom, seg_len, extra_rings=(), min_angle=28.0, quiet=True,
                 refine=(), spacing=None, seg_max=None, seg_far=None):
-    """Maille une geometrie shapely avec Triangle, avec gradation.
+    """Mesh a shapely geometry with Triangle, with grading.
 
-    seg_len : longueur de reference des segments (um).
-    spacing : fonction pts(N,2) -> espacement local des points de bord. Par
-              defaut seg_len partout. Le maillage est fin sur les bords et
-              Triangle le laisse grossir vers l'interieur.
-    seg_far : espacement le plus grossier atteint par `spacing` (um), sert a
-              la premiere passe de subdivision. Defaut = max de spacing sur
-              les milieux d'aretes.
-    seg_max : taille maximale des triangles interieurs (um), None = aucune.
-    refine  : liste de (x, y, seg_local) imposant une taille de maille dans la
-              region fermee contenant (x, y).
+    Args:
+        geom: Shapely geometry to mesh, coordinates in um.
+        seg_len: Reference length of the boundary segments (um).
+        extra_rings: Contours (N, 2) in um that must appear as mesh edges.
+        min_angle: Minimum triangle angle asked from Triangle (degrees).
+        quiet: If True, Triangle prints nothing.
+        refine: List of tuples (x, y, seg_local), in um, that impose a mesh
+            size in the closed region containing (x, y). Ignored when seg_max is
+            set, which is always the case from build_model.
+        spacing: Function that takes points (N, 2) and returns the local
+            spacing (um) of the boundary points. None uses seg_len
+            everywhere. The mesh is fine on the edges and Triangle lets it
+            grow towards the interior.
+        seg_max: Maximum size of the interior triangles (um), None for no
+            limit.
+        seg_far: Coarsest spacing reached by spacing (um), used by the first
+            subdivision pass. None takes the maximum of spacing over the edge
+            midpoints.
+
+    Returns:
+        Tuple (vertices, triangles): a (V, 2) array in um and a (T, 3) array
+        of vertex indices.
+
+    Raises:
+        RuntimeError: If Triangle fails. The segment graph is then saved in
+            scdc_pslg_debug.npz in the working directory.
     """
     import triangle as tr
     if spacing is None:
@@ -342,6 +503,15 @@ def triangulate(geom, seg_len, extra_rings=(), min_angle=28.0, quiet=True,
 
 
 def contains_mask(geom, pts):
+    """Tell which points lie inside a geometry.
+
+    Args:
+        geom: Shapely geometry, coordinates in um.
+        pts: (N, 2) array in um.
+
+    Returns:
+        Boolean array of length N. Points on the boundary are outside.
+    """
     import shapely
     return np.asarray(shapely.contains_xy(geom, pts[:, 0], pts[:, 1]))
 
@@ -350,14 +520,20 @@ def contains_mask(geom, pts):
 # Pieds des ponts et piliers
 # ----------------------------------------------------------------------
 def _select_feet(parts, mode="ends"):
-    """Choix des pieds parmi les composantes connexes de pont ∩ metal.
+    """Choose the feet of a bridge among its overlaps with the metal.
 
-    mode "ends" : un pont ne repose que sur ses deux extremites. On garde
-    les deux composantes dont les centroides sont les plus eloignes, ce qui
-    elimine les conducteurs simplement survoles (conducteur central d'une
-    CPW, pistes croisees). Retourne (pieds_gardes, pieds_ignores).
-    mode "all"  : toutes les composantes (comportement historique, vias
-    multiples).
+    With mode "ends" a bridge rests on its two ends only: the two connected
+    components whose centroids are furthest apart are kept, which removes the
+    conductors that are merely flown over (centre conductor of a CPW, crossed
+    tracks). With mode "all" every component is a foot (multiple vias).
+
+    Args:
+        parts: List of shapely polygons, the components of bridge and metal
+            overlap, coordinates in um.
+        mode: "ends" or "all". Any other value behaves as "ends".
+
+    Returns:
+        Tuple (kept, dropped) of lists of polygons.
     """
     if mode == "all" or len(parts) <= 2:
         return list(parts), []
@@ -376,21 +552,31 @@ _GMD_SQUARE_SHELL = 0.5823
 
 
 def pillar_self_inductance(side, height, lambda_L=None, mu0=4.0e-13 * np.pi):
-    """Inductance d'un pilier droit, section carree de cote `side`, longueur
-    `height` (um), en henry.
+    """Return the self-inductance of a straight square pillar.
 
-    Partie magnetique, formule du conducteur droit avec distance moyenne
-    geometrique R de la section (Rosa 1908, Grover 1946)
+    Magnetic part, formula of a straight conductor with R the geometric mean
+    distance of the contour of the section (Rosa 1908, Grover 1946), the
+    current flowing on the surface so that there is no internal term:
 
-        L = (mu0 h / 2 pi) [ ln(2h/R) - 1 + R/h ],   R = 0.5823 a
+        L = (mu0 h / 2 pi) [ln(2h/R) - 1 + R/h],   R = 0.5823 a
 
-    valable pour h >> a, l'erreur relative etant O((a/h)^2). Le courant
-    circulant en surface, il n'y a pas de terme interne.
-
-    Partie cinetique, couche de Meissner d'epaisseur lambda_L sur le
-    perimetre 4a (valable pour a >> lambda_L)
+    valid for h >> a, the relative error being O((a/h)^2). Kinetic part, a
+    Meissner layer of thickness lambda_L on the perimeter 4a (valid for
+    a >> lambda_L):
 
         L_kin = mu0 lambda_L h / (4 a)
+
+    The function does not check h >> a.
+
+    Args:
+        side: Side a of the square section (um).
+        height: Length h of the pillar (um).
+        lambda_L: London penetration depth (um). None or 0 drops the kinetic
+            part.
+        mu0: Vacuum permeability in H/um.
+
+    Returns:
+        Inductance in H.
     """
     R = _GMD_SQUARE_SHELL * side
     Lm = mu0 * height / (2 * np.pi) * (np.log(2 * height / R) - 1.0 + R / height)
@@ -399,13 +585,24 @@ def pillar_self_inductance(side, height, lambda_L=None, mu0=4.0e-13 * np.pi):
 
 
 def pillar_mutual_inductance(dist, height, mu0=4.0e-13 * np.pi):
-    """Mutuelle entre deux piliers paralleles de meme longueur h, axes a la
-    distance d, courants comptes dans le meme sens (Grover, filaments)
+    """Return the mutual inductance of two parallel pillars.
 
-        M = (mu0 h / 2 pi) [ ln(h/d + sqrt(1 + h^2/d^2)) - sqrt(1 + d^2/h^2) + d/h ]
+    Grover filament formula for two pillars of the same length h whose axes
+    are a distance d apart, currents counted in the same direction:
 
-    La distance des axes remplace la distance moyenne geometrique entre les
-    deux sections, ce qui est exact a O((a/d)^2) pres.
+        M = (mu0 h / 2 pi) [ln(h/d + sqrt(1 + h^2/d^2))
+                            - sqrt(1 + d^2/h^2) + d/h]
+
+    The axis distance replaces the geometric mean distance between the two
+    sections, which is exact to O((a/d)^2).
+
+    Args:
+        dist: Axis distance d (um), scalar or array, not zero.
+        height: Length h of the pillars (um).
+        mu0: Vacuum permeability in H/um.
+
+    Returns:
+        Mutual inductance in H, same shape as dist.
     """
     d = np.asarray(dist, dtype=float)
     r = height / d
@@ -414,14 +611,21 @@ def pillar_mutual_inductance(dist, height, mu0=4.0e-13 * np.pi):
 
 
 def pillar_inductance_matrix(centers, side, height, lambda_L=None):
-    """Matrice (n, n) des inductances propres et mutuelles des piliers.
+    """Return the matrix of the pillar self and mutual inductances.
 
-    centers : (n, 2) positions des axes. L'energie des piliers vaut
-    (1/2) I^T L I, I_k etant le courant montant dans le pilier k.
+    The pillar energy is (1/2) I^T L I, I_k being the current flowing up
+    pillar k. Vertical currents do not couple to the horizontal sheets (the
+    product J.J' of the Neumann kernel is zero) and produce no B_z, so the
+    pillars enter the problem through this matrix only.
 
-    Les courants verticaux ne se couplent pas aux nappes horizontales, le
-    produit scalaire J.J' du noyau de Neumann etant nul, et ne produisent pas
-    de B_z. Les piliers n'interviennent donc que par cette matrice.
+    Args:
+        centers: (n, 2) positions of the pillar axes (um).
+        side: Side of the square section (um).
+        height: Pillar height (um).
+        lambda_L: London penetration depth (um), None for no kinetic term.
+
+    Returns:
+        (n, n) array in H.
     """
     centers = np.atleast_2d(np.asarray(centers, dtype=float))
     n = len(centers)
@@ -437,14 +641,28 @@ def pillar_inductance_matrix(centers, side, height, lambda_L=None):
 
 # ----------------------------------------------------------------------
 def _junction_geometry_factor(jn, V, T, verbose=True):
-    """Resout Laplace dans le patch entre ses deux zones de contact.
+    """Solve Laplace's equation in a junction patch.
 
-    Contacts : noeuds du patch partages avec des triangles hors patch,
-    regroupes par connexite le long du bord du patch. Les deux plus grands
-    groupes sont les electrodes A (V=0) et B (V=1).
-        G = Int |grad V|^2 dA,   F = L/L_carre = 1/G,
-        I_J = Int K.grad V dA   (exact pour K conservatif dans le patch).
-    Stocke jn['F'], jn['gradV'] (n_tri_patch, 2), jn['contacts'].
+    The patch nodes shared with triangles outside the patch are grouped by
+    connectivity along the patch boundary. The two largest groups are the
+    electrodes A (V = 0) and B (V = 1). Then
+
+        G = Int |grad V|^2 dA,   F = L / L_square = 1/G,
+        I_J = Int K.grad V dA    (exact for K conservative in the patch).
+
+    The entries F, gradV ((n_tri_patch, 2) array in 1/um) and contacts (node
+    indices of A and B) are stored in jn.
+
+    Args:
+        jn: Junction dictionary with the keys index and tri (indices of its
+            triangles).
+        V: (N, 2) mesh vertices (um).
+        T: (M, 3) mesh triangles.
+        verbose: If True, print a warning when the patch touches more than two
+            metal regions.
+
+    Raises:
+        ValueError: If the patch has no triangle or a single contact region.
     """
     import scipy.sparse as sp
     import scipy.sparse.linalg as spla
@@ -528,16 +746,24 @@ def _junction_geometry_factor(jn, V, T, verbose=True):
 # Airbridges as exact rectangles
 # ----------------------------------------------------------------------
 def _rectify_bridges(bridges, snap_deg=0.5, iou_warn=0.95, verbose=True):
-    """Replaces each layer-2 polygon by its closest rectangle.
+    """Replace each layer-2 polygon by its closest rectangle.
 
-    The closest rectangle minimises the area of the symmetric difference
-    with the polygon, see rectfit.py (moment tensor and minimum-area
-    bounding rectangle for the orientation, then each edge placed where
-    half of its length lies inside the polygon). A rectangle tilted by at
-    most snap_deg degrees with respect to the x or y axis is made exactly
-    axis-aligned, its centre and sides being kept.
+    The closest rectangle minimises the area of the symmetric difference with
+    the polygon, see rectfit.py (moment tensor and minimum-area bounding
+    rectangle for the orientation, then each edge placed where half of its
+    length lies inside the polygon). A rectangle tilted by at most snap_deg
+    with respect to the x or y axis is made exactly axis-aligned, its centre
+    and sides being kept.
 
-    Returns (rectangles as shapely polygons, list of fit dictionaries).
+    Args:
+        bridges: List of shapely polygons, coordinates in um.
+        snap_deg: Largest tilt that is snapped to the axes (degrees).
+        iou_warn: A warning is printed below this intersection over union.
+        verbose: If True, print warnings and a summary.
+
+    Returns:
+        Tuple (rectangles, fits): shapely polygons and the dictionaries of
+        rectfit.fit_rectangle, each with an added key index.
     """
     from shapely.geometry import Polygon
     from scipy.spatial import cKDTree
@@ -603,65 +829,105 @@ def build_model(gds_path, *,
                 cell=None, scale=1.0,
                 current=1e-3, ground_resistances=None, require_sources=True,
                 verbose=True):
-    """Construit l'assemblage, les terminaux et les contacts a partir du GDS.
+    """Build the assembly, terminals and contacts of a problem from a GDS.
 
-    Le layer 3 peut contenir plusieurs polygones d'injection. Chacun donne
-    un jeu de terminaux (`terminal_sets[j]`, injection de `current` dans le
-    polygone j, retours par les polygones du layer 4), le calcul etant mene
-    pour chaque polygone comme s'il etait seul. Les polygones des layers 3
-    et 5 sont nommes par un label GDS place a l'interieur, sinon S0, S1 ...
-    et L0, L1 ... (ordre par centroide croissant en x puis y).
+    Layer 3 may hold several injection polygons. Each gives one terminal set
+    (terminal_sets[j]: injection of current in polygon j, returns through the
+    layer-4 polygons connected to it in DC), computed as if it were alone.
+    The polygons of layers 3 and 5 are named by a GDS label placed inside
+    them, otherwise S0, S1, ... and L0, L1, ... in order of increasing
+    centroid x, then y. The polygons of one layer that overlap or touch are
+    merged before anything else.
 
-    Le layer 1 est decrit soit par (thickness, lambda_L), soit par L_square
-    en henry par carre. Les jonctions (layer 6) sont des rectangles ; chacune
-    recoit une inductance L_J fournie, par ordre de priorite, par
-      1. un label GDS place dans le rectangle (texte "EJ=25GHz", "Ic=30uA",
-         "LJ=5nH", "Rn=8kOhm Delta=180ueV", separateurs espace ou virgule),
-      2. le fichier JSON junction_file, liste d'objets {"x","y", + une des
-         cles EJ_GHz, Ic_uA, LJ_nH, Rn_Ohm/Delta_ueV} rapportes au rectangle
-         qui contient (x, y),
-      3. junction_default, dictionnaire du meme type sans x, y.
+    Layer 1 is described either by (thickness, lambda_L) or by L_square, which
+    takes precedence. Junctions (layer 6) are rectangles. Each receives an
+    inductance from, in order of priority, (1) a GDS label inside the
+    rectangle ("EJ=25GHz", "Ic=30uA", "LJ=5nH", "Rn=8kOhm Delta=180ueV"),
+    (2) the JSON file junction_file, a list of objects {"x", "y", and one of
+    EJ_GHz, Ic_uA, LJ_nH, Rn_Ohm with Delta_ueV} applied to the rectangle
+    containing (x, y), (3) junction_default.
 
-    Maillage gradue : les bords sont discretises a seg_len a moins de
-    fine_radius des surfaces du layer 5 et des jonctions, a seg_far au-dela
-    (defaut 5*seg_len), et les triangles interieurs sont plafonnes a seg_max
-    (defaut 30*seg_len).
+    Graded mesh: the edges are cut at seg_len within fine_radius of the
+    layer-5 surfaces and of the junctions, and at seg_far beyond; if there is
+    neither, seg_len is used everywhere. Interior triangles are capped at
+    seg_max.
 
-    min_seg : tolerance (um) of the Douglas-Peucker simplification of the
-    layer-1 contours, applied before noding, the neighbourhood of the
-    junctions being kept exact.
-    pad_tol : tolerance (um) of the simplification of the layer-3 and
-    layer-4 polygons. It is applied to each pad polygon BEFORE its
-    intersection with the metal, so that wherever the contact contour
-    follows a metal edge it is that edge exactly and no near-tangent pair
-    of lines reaches Triangle. None = contours kept as drawn.
+    Bridges (layer 2): the polygon is the top view of the bridge. Its feet are
+    the connected components of bridge and metal overlap selected by
+    bridge_feet. Each foot is tied to the plane by a vertical pillar of square
+    section pillar_side and height pillar_height, whose self and mutual
+    inductances are returned in pillar_L. With bridge_shape "rect" each
+    polygon is first replaced by its closest rectangle (rectfit.py).
 
-    Ponts (layer 2). Le polygone est la vue de dessus du pont. Ses pieds sont
-    les composantes connexes de pont ∩ metal retenues par `bridge_feet`
-      "ends" : les deux composantes les plus eloignees l'une de l'autre, les
-               autres (conducteur central d'une CPW, pistes survolees) sont
-               ignorees et le pont les enjambe sans contact ;
-      "all"  : toutes les composantes (vias multiples).
-    Chaque pied retenu est relie au plan par un pilier vertical de section
-    carree `pillar_side` et de hauteur `pillar_height` (defaut bridge_height),
-    dont l'inductance propre et les mutuelles pilier-pilier sont retournees
-    dans `pillar_L` (matrice n_contacts x n_contacts, courants montants).
-    `pillars=False` desactive ce terme. `pillar_lambda` (defaut lambda_L du
-    pont) sert a la petite contribution cinetique du pilier.
+    Args:
+        gds_path: Path of the GDS file.
+        bridge_shape: "rect" or "exact" (polygons as drawn).
+        bridge_snap_angle: Tilt (degrees) below which a bridge rectangle is
+            made axis-aligned.
+        seg_len: Edge segment length near the region of interest (um).
+        thickness: Thickness of the layer-1 film (um).
+        lambda_L: London penetration depth of layer 1 (um).
+        L_square: Sheet inductance of layer 1 (H per square).
+        seg_far: Edge segment length far from the region of interest (um),
+            None for 5*seg_len.
+        fine_radius: Radius of the region of interest (um), None for
+            200*seg_len/1.5.
+        seg_max: Maximum size of the interior triangles (um), None for
+            30*seg_len.
+        layer_metal: GDS layer of the film.
+        layer_bridge: GDS layer of the airbridges.
+        layer_source: GDS layer of the injection polygons.
+        layer_ground: GDS layer of the ground returns.
+        layer_loop: GDS layer of the flux surfaces.
+        layer_junction: GDS layer of the junctions.
+        junction_default: Junction parameters used when no label and no file
+            entry apply, for example {"EJ_GHz": 20}.
+        junction_file: Path of the JSON junction file.
+        min_seg: Tolerance (um) of the Douglas-Peucker simplification of the
+            layer-1 contours, applied before noding; the neighbourhood of the
+            junctions is kept exact. None keeps the contours as drawn.
+        pad_tol: Tolerance (um) of the simplification of the layer-3 and
+            layer-4 polygons, applied before their intersection with the
+            metal, so that a contact contour that follows a metal edge is that
+            edge exactly. None keeps the pads as drawn.
+        bridge_height: Height of the bridge sheets above the plane (um).
+        bridge_thickness: Film thickness of the bridges (um), None for
+            thickness.
+        bridge_lambda: London depth of the bridges (um), None for lambda_L.
+        bridge_L_square: Sheet inductance of the bridges (H per square). If it,
+            bridge_thickness and bridge_lambda are all None, the bridges take
+            the Lambda of layer 1.
+        bridge_feet: "ends" (two furthest overlaps) or "all".
+        pillar_side: Side of the square pillar section (um).
+        pillar_height: Pillar height (um), None for bridge_height.
+        pillar_lambda: London depth of the pillar kinetic term (um), None for
+            bridge_lambda, then lambda_L.
+        pillars: False removes the pillar inductance.
+        cell: Cell to read, None for the first top-level cell.
+        scale: Factor that converts GDS user units to um.
+        current: Injected current (A).
+        ground_resistances: Resistance (Ohm) of each layer-4 polygon, in the
+            order of increasing centroid x, then y. None for 0.01 Ohm each.
+        require_sources: If False (applied-field computation, run.py --Bext),
+            layers 3 and 4 may both be empty and terminal_sets is then empty.
+            A layer-3 polygon still requires a layer-4 polygon.
+        verbose: If True, print progress and warnings.
 
-    Bridge shape. With bridge_shape="rect" (default) every connected
-    component of layer 2 is replaced by its closest rectangle, the one
-    minimising the area of the symmetric difference (rectfit.py), before
-    the feet are computed. Rectangles tilted by at most bridge_snap_angle
-    degrees with respect to the axes are made exactly axis-aligned.
-    bridge_shape="exact" keeps the polygons as drawn. The fits are
-    returned in `bridge_fits` (None in exact mode).
+    Returns:
+        Dictionary with the keys assembly, bridge_fits (None in exact mode or
+        without bridge), bridge_shape, terminals (first terminal set),
+        terminal_sets, sources, source_names, loop_names, contacts, pillar_L
+        (H), current (A), rings (flux surfaces), metal, Lambda (um),
+        ground_share, ground_shares, src_contacts, gnd_contacts, bridges,
+        junctions and overlays.
 
-    require_sources : when False (applied-field computation, run.py
-    --Bext), layers 3 and 4 may both be empty, terminal_sets is then an
-    empty list. A layer-3 polygon still requires at least one layer-4 pad.
-
-    Retourne un dictionnaire avec toutes les pieces du probleme.
+    Raises:
+        ValueError: If Lambda is not defined, a required layer is empty,
+            bridge_shape is unknown, an injection polygon does not overlap the
+            metal or holds no mesh node, a junction has no parameters or a single
+            electrode, the number of resistances is wrong or a source has no
+            return path.
+        RuntimeError: If Triangle fails.
     """
     import json
     from shapely.ops import unary_union
@@ -749,6 +1015,15 @@ def build_model(gds_path, *,
     # polygons are simplified first, the metal edge then bounds the contact
     # exactly where the pad overhangs it.
     def _simplify_pad(p, tol):
+        """Simplify one pad polygon before its intersection with the metal.
+
+        Args:
+            p: Shapely polygon (um).
+            tol: Simplification tolerance (um), None or 0 for no change.
+
+        Returns:
+            Simplified geometry, or p if the result would be empty.
+        """
         if not tol:
             return p
         q = unary_union(_as_polygon_list(
@@ -848,6 +1123,14 @@ def build_model(gds_path, *,
     if roi_parts:
         roi = unary_union(roi_parts).buffer(fine_radius)
         def spacing(p):
+            """Return the local boundary spacing of the graded mesh.
+
+            Args:
+                p: (N, 2) points (um).
+
+            Returns:
+                Array (um): seg_len inside the region of interest, seg_far outside.
+            """
             m = contains_mask(roi, p)
             return np.where(m, seg_len, seg_far)
     else:
@@ -910,6 +1193,15 @@ def build_model(gds_path, *,
     off = asm.node_offset
 
     def nodes_in(geom, sheet_idx):
+        """Return the global indices of the mesh nodes of a sheet inside a geometry.
+
+        Args:
+            geom: Shapely geometry (um), enlarged by seg_len * 1e-6.
+            sheet_idx: Index of the sheet in the assembly.
+
+        Returns:
+            Integer array of global node indices.
+        """
         s = asm.sheets[sheet_idx]
         m = contains_mask(geom.buffer(seg_len * 1e-6), s.points)
         return np.where(m)[0] + off[sheet_idx]

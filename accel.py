@@ -1,25 +1,25 @@
-"""
-accel.py -- Backends pour les parties couteuses de fast.py.
+"""Backends for the expensive parts of fast.py.
 
-Trois implementations d'une meme interface.
+Three implementations of one interface.
 
-  numpy  : numpy + scipy.fft multithread (workers = nombre de coeurs), et
-           decoupage en blocs traites par un pool de threads pour les
-           calculs de paires (numpy libere le GIL sur les ufuncs).
-           C'est le backend de reference, teste, en double precision.
-  mlx    : Apple MLX (GPU Metal, memoire unifiee). Simple precision.
-  torch  : PyTorch, device 'mps' sur Apple Silicon (ou 'cuda'). Simple
-           precision sur MPS.
+- numpy: numpy + multithreaded scipy.fft (workers = number of cores), and pair
+  computations cut into blocks processed by a pool of threads (numpy releases
+  the GIL in ufuncs). This is the reference backend, tested, in double
+  precision.
+- mlx: Apple MLX (Metal GPU, unified memory). Single precision.
+- torch: PyTorch, device 'mps' on Apple Silicon (or 'cuda'). Single precision
+  on MPS.
 
-Les backends GPU sont experimentaux : ils n'ont pas pu etre executes sur la
-machine qui a ecrit ce code. Un autotest compare leurs resultats a numpy sur
-un echantillon au demarrage et retombe sur numpy en cas d'ecart. Toute
-l'arithmetique GPU utilise des coordonnees relatives (centre des triangles
-en float64 cote CPU, ecarts en float32) pour eviter la perte de precision de
-la simple precision sur des puces de plusieurs millimetres.
+The GPU backends are experimental: they could not be run on the machine where
+this code was written. A self-test compares their results with numpy on a
+sample at startup and falls back to numpy on a mismatch. All the GPU arithmetic
+uses relative coordinates (triangle centres in float64 on the CPU side,
+differences in float32) to avoid the loss of precision of single precision on
+chips of several millimetres.
 
-Choix : variable d'environnement SCDC_BACKEND=numpy|mlx|torch|auto, ou
-argument backend= des fonctions de fast.py.
+Choice: backend= argument of the functions of fast.py and get_backend. The
+environment variable SCDC_BACKEND=numpy|mlx|torch|auto is read only when
+get_backend receives an empty name; its default, "auto", hides the variable.
 """
 
 from __future__ import annotations
@@ -34,17 +34,32 @@ N_WORKERS = max(1, os.cpu_count() or 1)
 
 # ======================================================================
 class NumpyBackend:
+    """Reference backend on the CPU, double precision, multithreaded."""
     name = "numpy"
     dtype = np.float64
 
     def __init__(self, workers=None):
+        """Set the number of threads.
+
+        Args:
+            workers: Number of threads. Default: number of cores.
+        """
         self.workers = workers or N_WORKERS
         import scipy.fft as sfft
         self.sfft = sfft
 
     # ---------------------------------------------------- utilitaires
     def _pmap(self, fn, n, chunk):
-        """Applique fn(s, e) sur des blocs [s, e) en parallele (threads)."""
+        """Apply fn(s, e) to blocks [s, e) in parallel (threads).
+
+        Args:
+            fn: Function of the block bounds.
+            n: Total number of items (at least 1).
+            chunk: Block size.
+
+        Returns:
+            List of the results of fn.
+        """
         bounds = [(s, min(s + chunk, n)) for s in range(0, n, chunk)]
         if self.workers == 1 or len(bounds) == 1:
             return [fn(s, e) for s, e in bounds]
@@ -53,14 +68,31 @@ class NumpyBackend:
 
     # ---------------------------------------------------- paires exactes
     def exact_pairs(self, cen, qrel, z, area, I, J, chunk=300000):
-        """G_ij = A_i A_j <1/|r-r'|> (quadrature 3x3), diagonale analytique.
+        """Compute G_ij = IntInt dA dA' / |r-r'| for given pairs of triangles.
 
-        cen  : (M,3) centres (x, y, z) float64
-        qrel : (M,3,2) points de quadrature relatifs au centre
+        3x3 quadrature, analytic value of the equivalent disk on the diagonal.
+
+        Args:
+            cen: (M, 3) triangle centres (x, y, z), um, float64.
+            qrel: (M, 3, 2) quadrature points relative to the centre, um.
+            z: Altitudes of the triangles, um (unused, cen holds them).
+            area: (M,) areas, um^2.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            Array of len(I) values, in um^3.
         """
         out = np.empty(len(I))
 
         def work(s, e):
+            """Fill the pairs s to e of the output.
+
+            Args:
+                s: First pair.
+                e: One past the last pair.
+            """
             i, j = I[s:e], J[s:e]
             dc = cen[i] - cen[j]                      # (n,3) float64
             dz2 = dc[:, 2] ** 2
@@ -81,13 +113,35 @@ class NumpyBackend:
 
     # ---------------------------------------------------- paires grille
     def grid_pairs(self, fp_i, fp_j, fp_w, plane, tab, R, I, J, chunk=150000):
-        """(S K S^T)_ij par table du noyau grille. tab : (npl,npl,2R+1,2R+1)."""
+        """Compute (S K S^T)_ij for given pairs, from a table of the grid kernel.
+
+        Args:
+            fp_i: (M, 12) grid x indices of the footprint of each triangle.
+            fp_j: (M, 12) grid y indices.
+            fp_w: (M, 12) projection weights, um^2.
+            plane: (M,) index of the z plane of each triangle.
+            tab: (npl, npl, 2R+1, 2R+1) kernel values against the grid offset, 1/um.
+            R: Half width of the table, in cells. Larger offsets are silently clipped
+                to the edge of the table.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            Array of len(I) values, in um^3.
+        """
         npl = tab.shape[0]
         W = 2 * R + 1
         tflat = tab.ravel()
         out = np.empty(len(I))
 
         def work(s, e):
+            """Fill the pairs s to e of the output.
+
+            Args:
+                s: First pair.
+                e: One past the last pair.
+            """
             i, j = I[s:e], J[s:e]
             base = (plane[i] * npl + plane[j]) * (W * W)      # (n,)
             acc = np.zeros(e - s)
@@ -105,35 +159,79 @@ class NumpyBackend:
 
     # ---------------------------------------------------- FFT
     def prepare_kernel(self, K):
-        """Precalcule la transformee d'un noyau reel (NX,NY)."""
+        """Precompute the transform of a real kernel.
+
+        Args:
+            K: (NX, NY) kernel samples, 1/um.
+
+        Returns:
+            Real FFT of K.
+        """
         return self.sfft.rfft2(K, workers=self.workers)
 
     def conv(self, Q, Khat, NX, NY):
-        """Convolution lineaire de Q (nx,ny) par le noyau, retour (nx,ny)."""
+        """Linear convolution of a grid source by the kernel.
+
+        Args:
+            Q: (nx, ny) sources on the grid.
+            Khat: Kernel transform of prepare_kernel.
+            NX: FFT size along x, at least 2*nx - 1.
+            NY: FFT size along y, at least 2*ny - 1.
+
+        Returns:
+            (nx, ny) potential.
+        """
         nx, ny = Q.shape
         F = self.sfft.rfft2(Q, s=(NX, NY), workers=self.workers)
         out = self.sfft.irfft2(F * Khat, s=(NX, NY), workers=self.workers)
         return out[:nx, :ny]
 
     def to_host(self, x):
+        """Return x as a numpy array.
+
+        Args:
+            x: Array of the backend.
+
+        Returns:
+            numpy array.
+        """
         return np.asarray(x)
 
 
 # ======================================================================
 class MLXBackend:
-    """Apple MLX. Toute l'arithmetique en float32 sur le GPU."""
+    """Apple MLX backend. All the arithmetic is in float32 on the GPU.
+
+    The methods have the arguments, units and results of NumpyBackend, with larger
+    default block sizes.
+    """
     name = "mlx"
     dtype = np.float32
 
     def __init__(self):
+        """Import MLX and create the cache of uploaded arrays.
+
+        Raises:
+            ImportError: If MLX is not installed.
+        """
         import mlx.core as mx
         self.mx = mx
         self._cache = {}
 
     def _dev(self, key, arr, dtype=None):
-        """Uploads arr once. The host array is kept in the cache so that the
-        identity test stays valid, an id() being reusable once the array is
-        freed."""
+        """Upload an array once.
+
+        The host array is kept in the cache so that the identity test stays valid, an
+        id() being reusable once the array is freed.
+
+        Args:
+            key: Name of the cache slot.
+            arr: Host array.
+            dtype: numpy type, default float32.
+
+        Returns:
+            MLX array.
+        """
         ent = self._cache.get(key)
         if ent is None or ent[0] is not arr:
             dev = self.mx.array(np.ascontiguousarray(
@@ -143,6 +241,20 @@ class MLXBackend:
         return ent[1]
 
     def exact_pairs(self, cen, qrel, z, area, I, J, chunk=2000000):
+        """Exact pair integrals, see NumpyBackend.exact_pairs.
+
+        Args:
+            cen: (M, 3) centres, um.
+            qrel: (M, 3, 2) relative quadrature points, um.
+            z: Unused.
+            area: (M,) areas, um^2.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            float64 array of len(I) values, um^3.
+        """
         mx = self.mx
         qr = self._dev('qrel', qrel.reshape(len(qrel), 6))     # (M,6)
         ar = self._dev('area', area)
@@ -170,6 +282,22 @@ class MLXBackend:
         return out
 
     def grid_pairs(self, fp_i, fp_j, fp_w, plane, tab, R, I, J, chunk=1000000):
+        """Grid pair values, see NumpyBackend.grid_pairs for the arguments.
+
+        Args:
+            fp_i: Footprint x indices.
+            fp_j: Footprint y indices.
+            fp_w: Footprint weights.
+            plane: Plane of each triangle.
+            tab: Kernel table.
+            R: Half width of the table.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            float64 array of len(I) values, um^3.
+        """
         mx = self.mx
         npl = tab.shape[0]
         W = 2 * R + 1
@@ -195,10 +323,29 @@ class MLXBackend:
         return out
 
     def prepare_kernel(self, K):
+        """Transform of a real kernel.
+
+        Args:
+            K: (NX, NY) kernel samples, 1/um.
+
+        Returns:
+            MLX array, real FFT of K.
+        """
         mx = self.mx
         return mx.fft.rfft2(mx.array(K.astype(np.float32)))
 
     def conv(self, Q, Khat, NX, NY):
+        """Linear convolution, see NumpyBackend.conv.
+
+        Args:
+            Q: (nx, ny) sources.
+            Khat: Kernel transform.
+            NX: FFT size along x.
+            NY: FFT size along y.
+
+        Returns:
+            (nx, ny) float64 numpy array.
+        """
         mx = self.mx
         nx, ny = Q.shape
         F = mx.fft.rfft2(mx.array(Q.astype(np.float32)), s=(NX, NY))
@@ -207,16 +354,35 @@ class MLXBackend:
         return np.array(out, dtype=np.float64)
 
     def to_host(self, x):
+        """Copy an MLX array to a float64 numpy array.
+
+        Args:
+            x: MLX array.
+
+        Returns:
+            numpy array.
+        """
         return np.array(x, dtype=np.float64)
 
 
 # ======================================================================
 class TorchBackend:
-    """PyTorch, device mps (Apple) ou cuda. float32 sur mps."""
+    """PyTorch backend, device mps (Apple) or cuda; float32, float64 on the CPU.
+
+    The methods have the arguments, units and results of NumpyBackend.
+    """
     name = "torch"
     dtype = np.float32
 
     def __init__(self, device=None):
+        """Choose the device and the precision.
+
+        Args:
+            device: "mps", "cuda" or "cpu". Default: the first available of these.
+
+        Raises:
+            ImportError: If torch is not installed.
+        """
         import torch
         self.t = torch
         if device is None:
@@ -232,6 +398,19 @@ class TorchBackend:
         self._cache = {}
 
     def _dev(self, key, arr, dtype=None):
+        """Upload an array and cache it under (key, id(arr)).
+
+        The cache does not keep the host array alive: if a temporary array is freed and
+        a new one receives the same id, the old tensor is returned.
+
+        Args:
+            key: Name of the cache slot.
+            arr: Host array.
+            dtype: torch type, default the floating type of the backend.
+
+        Returns:
+            Tensor on the device.
+        """
         k = (key, id(arr))
         if k not in self._cache:
             self._cache[k] = self.t.as_tensor(
@@ -240,6 +419,20 @@ class TorchBackend:
         return self._cache[k]
 
     def exact_pairs(self, cen, qrel, z, area, I, J, chunk=2000000):
+        """Exact pair integrals, see NumpyBackend.exact_pairs.
+
+        Args:
+            cen: (M, 3) centres, um.
+            qrel: (M, 3, 2) relative quadrature points, um.
+            z: Unused.
+            area: (M,) areas, um^2.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            float64 array of len(I) values, um^3.
+        """
         t = self.t
         qr = self._dev('qrel', qrel.reshape(len(qrel), 6))
         ar = self._dev('area', area)
@@ -263,6 +456,22 @@ class TorchBackend:
         return out
 
     def grid_pairs(self, fp_i, fp_j, fp_w, plane, tab, R, I, J, chunk=1000000):
+        """Grid pair values, see NumpyBackend.grid_pairs for the arguments.
+
+        Args:
+            fp_i: Footprint x indices.
+            fp_j: Footprint y indices.
+            fp_w: Footprint weights.
+            plane: Plane of each triangle.
+            tab: Kernel table.
+            R: Half width of the table.
+            I: First triangle of each pair.
+            J: Second triangle of each pair.
+            chunk: Number of pairs per block.
+
+        Returns:
+            float64 array of len(I) values, um^3.
+        """
         t = self.t
         npl = tab.shape[0]
         W = 2 * R + 1
@@ -287,10 +496,29 @@ class TorchBackend:
         return out
 
     def prepare_kernel(self, K):
+        """Transform of a real kernel.
+
+        Args:
+            K: (NX, NY) kernel samples, 1/um.
+
+        Returns:
+            Tensor, real FFT of K.
+        """
         t = self.t
         return t.fft.rfft2(t.as_tensor(K, device=self.device, dtype=self.fdt))
 
     def conv(self, Q, Khat, NX, NY):
+        """Linear convolution, see NumpyBackend.conv.
+
+        Args:
+            Q: (nx, ny) sources.
+            Khat: Kernel transform.
+            NX: FFT size along x.
+            NY: FFT size along y.
+
+        Returns:
+            (nx, ny) float64 numpy array.
+        """
         t = self.t
         nx, ny = Q.shape
         F = t.fft.rfft2(t.as_tensor(Q, device=self.device, dtype=self.fdt),
@@ -299,12 +527,32 @@ class TorchBackend:
         return out.cpu().numpy().astype(np.float64)
 
     def to_host(self, x):
+        """Copy a tensor to a float64 numpy array.
+
+        Args:
+            x: Tensor.
+
+        Returns:
+            numpy array.
+        """
         return x.cpu().numpy().astype(np.float64)
 
 
 # ======================================================================
 def _selftest(bk, ref, verbose=True):
-    """Compare bk a ref sur un petit probleme aleatoire. Retourne True si ok."""
+    """Compare a backend with the reference on a small random problem.
+
+    Exact pairs, grid pairs and FFT convolution are compared, with a tolerance of
+    1e-4 in single precision and 1e-10 in double precision.
+
+    Args:
+        bk: Backend under test.
+        ref: Reference backend (numpy).
+        verbose: Print the three deviations.
+
+    Returns:
+        True if all three are within tolerance.
+    """
     rng = np.random.default_rng(0)
     M = 400
     cen = np.column_stack([rng.uniform(0, 3000, M), rng.uniform(0, 3000, M),
@@ -341,7 +589,20 @@ def _selftest(bk, ref, verbose=True):
 
 
 def get_backend(name="auto", verbose=True):
-    """Retourne un backend valide. name : auto | numpy | mlx | torch."""
+    """Return a valid backend.
+
+    With "auto", MLX is tried, then PyTorch on a GPU, then numpy. A GPU backend
+    that is absent or fails the self-test is replaced.
+
+    Args:
+        name: "auto", "numpy", "mlx" or "torch". The environment variable
+            SCDC_BACKEND is used only if name is None or empty.
+        verbose: Print the self-test and, for an explicit name, a warning when the
+            backend is unavailable.
+
+    Returns:
+        Backend object.
+    """
     name = (name or os.environ.get("SCDC_BACKEND", "auto")).lower()
     ref = NumpyBackend()
     if name == "numpy":

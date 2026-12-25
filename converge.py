@@ -1,28 +1,30 @@
-"""
-converge.py -- Mesh-convergence study of the mutual-inductance matrix M.
+"""Mesh-convergence study of the mutual-inductance matrix M.
 
 Runs run.py for several values of --seg while holding every other mesh
 parameter fixed (--seg-far, --seg-max, --fine-radius, --grid), then fits
 
     M_ij(h) = M_ij(inf) + a_ij h^p_ij
 
-coefficient by coefficient on the three finest meshes and extrapolates to
-h -> 0 (Richardson extrapolation with observed order). The eigenvalues of
-M(inf)^-1 are recomputed from the extrapolated matrix.
+coefficient by coefficient on the three finest meshes and extrapolates to h -> 0
+(Richardson extrapolation with observed order). The eigenvalues of M(inf)^-1 are
+recomputed from the extrapolated matrix.
 
 Usage (all other options are forwarded verbatim to run.py):
 
-    python converge.py device.gds --seg 1.0,0.5,0.25 --Lsq 0.05 \
+    python converge.py device.gds --seg 1.0,0.5,0.25 --Lsq 0.05
         --seg-far 2.5 --seg-max 15 --fine-radius 70 --grid 8 --out conv
 
-If --seg-far, --seg-max or --fine-radius are omitted they are derived from
-the SMALLEST seg with the defaults of build_model (5 seg, 30 seg,
-200 seg / 1.5) and held fixed for all runs. --grid should be given
-explicitly, otherwise the pFFT grid follows the median triangle size and
-changes from one run to the next (a warning is printed).
+(one command line, wrapped here). Lengths are in um; --Lsq is in pH per square.
 
-With only two seg values the order cannot be estimated and --order (default
-1) is used. Outputs <out>_convergence.md and <out>_convergence.npz.
+If --seg-far, --seg-max or --fine-radius are omitted they are derived from the
+SMALLEST seg with the defaults of build_model (5 seg, 30 seg, 200 seg / 1.5) and
+held fixed for all runs. --grid should be given explicitly, otherwise the pFFT
+grid follows the median triangle size and changes from one run to the next (a
+warning is printed).
+
+With only two seg values the order cannot be estimated and --order (default 1)
+is used. Outputs <out>_convergence.md and <out>_convergence.npz. The column
+L = 2E/I^2 of the report is correct only for the default current of 1 mA.
 """
 
 from __future__ import annotations
@@ -43,15 +45,45 @@ FIXED = ("--seg-far", "--seg-max", "--fine-radius", "--grid")
 
 # ----------------------------------------------------------------------
 def _has_opt(argv, name):
+    """Test whether an option is present in a command line.
+
+    Args:
+        argv: List of arguments.
+        name: Option name, e.g. "--grid".
+
+    Returns:
+        True for "name" or "name=value".
+    """
     return any(a == name or a.startswith(name + "=") for a in argv)
 
 
 def _capture_run(argv):
-    """Call run.main(argv) and return whatever run.run returned."""
+    """Call run.main(argv) and return what run.run returned.
+
+    run.run is replaced temporarily by a wrapper that keeps its result.
+
+    Args:
+        argv: Arguments of run.py.
+
+    Returns:
+        Tuple (model, sols, res).
+
+    Raises:
+        RuntimeError: If run.main did not call run.run.
+    """
     box = {}
     orig = runmod.run
 
     def wrapped(*a, **kw):
+        """Call the original run.run and store its result.
+
+        Args:
+            *a: Positional arguments of run.run.
+            **kw: Keyword arguments of run.run.
+
+        Returns:
+            The result of run.run.
+        """
         out = orig(*a, **kw)
         box["ret"] = out
         return out
@@ -67,7 +99,18 @@ def _capture_run(argv):
 
 
 def _extract(ret):
-    """(model, sols, res) -> dict with M (2D, henry), names, energies."""
+    """Reduce the result of a run to the quantities of the study.
+
+    Args:
+        ret: Tuple (model, sols, res) of run.run.
+
+    Returns:
+        Dictionary with M (2D, H), n_tri, h_med and h_min (um), E (J, one per
+        source), iters, src and surf (names).
+
+    Raises:
+        RuntimeError: If the run returned no result (mesh-only mode).
+    """
     model, sols, res = ret
     if res is None:
         raise RuntimeError("run returned no result (mesh-only mode ?)")
@@ -97,11 +140,19 @@ def _extract(ret):
 
 # ----------------------------------------------------------------------
 def fit_order(h, m, p_min=0.05, p_max=4.0):
-    """Observed order p from three (h, m) pairs, h decreasing.
+    """Find the observed order p from three (h, m) pairs, h decreasing.
 
-    Solves  (m1 - m2)/(m2 - m3) = (h1^p - h2^p)/(h2^p - h3^p)  for p.
-    Returns (p, ok). ok is False when the sequence is not monotone or no
-    root exists in [p_min, p_max].
+    Solves (m1 - m2)/(m2 - m3) = (h1^p - h2^p)/(h2^p - h3^p) for p.
+
+    Args:
+        h: Three edge lengths, um, decreasing.
+        m: The three values of the quantity.
+        p_min: Lower bound of p.
+        p_max: Upper bound of p.
+
+    Returns:
+        Tuple (p, ok). ok is False (p = nan) when the sequence is not monotone or no
+        root exists in [p_min, p_max].
     """
     from scipy.optimize import brentq
     h1, h2, h3 = h
@@ -112,6 +163,14 @@ def fit_order(h, m, p_min=0.05, p_max=4.0):
     target = d12 / d23
 
     def f(p):
+        """Residual of the order equation at p.
+
+        Args:
+            p: Trial order.
+
+        Returns:
+            Difference between the model ratio and the observed one.
+        """
         return (h1 ** p - h2 ** p) / (h2 ** p - h3 ** p) - target
 
     try:
@@ -123,14 +182,31 @@ def fit_order(h, m, p_min=0.05, p_max=4.0):
 
 
 def extrapolate(h, m, p):
-    """M_inf from the two finest points and an order p."""
+    """Extrapolate to h = 0 from the two finest points and an order p.
+
+    Args:
+        h: Edge lengths, um, the finest last.
+        m: Values of the quantity on these meshes.
+        p: Convergence order.
+
+    Returns:
+        M_inf, in the unit of m.
+    """
     h2, h3 = h[-2], h[-1]
     a = (m[-2] - m[-1]) / (h2 ** p - h3 ** p)
     return m[-1] - a * h3 ** p
 
 
 def eig_inverse(M):
-    """Eigenvalues of M^-1 in mA/Phi0, sorted by increasing modulus."""
+    """Eigenvalues of M^-1 in mA/Phi0, sorted by increasing modulus.
+
+    Args:
+        M: Matrix of mutual inductances, in H.
+
+    Returns:
+        Array of (possibly complex) eigenvalues, or None if M is not square or the
+        inversion fails.
+    """
     if M.shape[0] != M.shape[1]:
         return None
     try:
@@ -141,12 +217,29 @@ def eig_inverse(M):
 
 
 def _fmt_c(x):
+    """Format a real or complex number for a table.
+
+    Args:
+        x: Number with real and imag attributes.
+
+    Returns:
+        String; the imaginary part is left out when negligible.
+    """
     return f"{x.real:.5g}" if abs(x.imag) < 1e-9 * max(abs(x.real), 1e-300) \
         else f"{x.real:.5g}{x.imag:+.3g}j"
 
 
 # ----------------------------------------------------------------------
 def main(argv=None):
+    """Run the convergence study from the command line and write its report.
+
+    Args:
+        argv: Command-line arguments without the program name. Default: sys.argv[1:].
+
+    Raises:
+        SystemExit: On a usage error (fewer than two seg values, --mesh-only).
+        RuntimeError: If M changes shape between runs or a run returns no result.
+    """
     argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(
         description="Mesh-convergence study of M over several --seg values. "
