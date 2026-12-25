@@ -265,9 +265,16 @@ the metal of layer 1.
   **both** `--bridge-thickness` and `--bridge-lambda`, or `--bridge-Lsq`.
 
 A foot is one single node of the model: the current crosses its whole area at no
-energy cost, as in a perfect short of the film below. Draw the feet with their
-real contact area. If the program warns that a bridge has only one foot, do not
-use the result: the foot still shorts the film.
+energy cost, as in a perfect short of the film below. Where the bridge is the only
+path, **no current is computed under a foot**, and its flux is missing from the
+inductances. Do not draw a large foot with its full contact area: draw an overlap
+of about 1 µm, keep the inner edge of the foot where the real one is, and keep the
+overlap several mesh segments long. In
+[example 9](examples.md#9-a-line-through-an-airbridge-with-large-feet) a mutual
+inductance is 46 % low with 22 µm feet and 2 % low with 1 µm feet (one geometry
+tested). The share of a current between a bridge and the film beside it also
+depends on the drawn overlap (example 6). If the program warns that a bridge has
+only one foot, do not use the result: the foot still shorts the film.
 
 Each foot is joined to the plane by a vertical **pillar** of square base
 `--pillar-side` (default 30 µm) and height `--pillar-height` (default the bridge
